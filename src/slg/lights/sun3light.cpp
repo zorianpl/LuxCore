@@ -89,7 +89,13 @@ void SunLight3::Preprocess() {
 	// almost unattenuated, wrong color. If the sun (partially) touches or is
 	// below the horizon, the radiance of the grazing horizon direction is
 	// used instead.
-	const double evaluationElevation = Max(localSunElevation, -horizonDip);
+	// Note: horizonDip above is the horizon zenith angle minus 90 degrees
+	// (~ -89.8 degrees), not the elevation of the horizon. The horizon
+	// elevation is -acos(R / (R + h)) (a fraction of a degree below 0).
+	// Clamping to -horizonDip evaluated the sun always at the zenith, so the
+	// disc never reddened near the horizon.
+	const double horizonElevation = -acos(planetRadius / (planetRadius + observerAltitude));
+	const double evaluationElevation = Max(localSunElevation, horizonElevation);
 	const double cosEvaluationElevation = cos(evaluationElevation);
 	// Sun direction with the elevation clamped to the horizon
 	const Vector localSunEvalDir(
