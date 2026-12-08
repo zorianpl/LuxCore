@@ -153,6 +153,10 @@ typedef struct {
 	// an OR of DIFFUSE, GLOSSY and SPECULAR.
 	BSDFEvent visibility;
 	int isDirectLightSamplingEnabled;
+	// World split: roles (OR of DIFFUSE, GLOSSY and SPECULAR) used by both direct
+	// light sampling and direct hits, plus camera visibility
+	BSDFEvent roleVisibility;
+	int isVisibleCamera;
 	
 	union {
 		NotIntersectableLightSource notIntersectable;

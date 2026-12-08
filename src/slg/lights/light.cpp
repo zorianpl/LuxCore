@@ -106,7 +106,11 @@ PropertiesUPtr InfiniteLightSource::ToProperties(const ImageMapCache &imgMapCach
 	props << NotIntersectableLightSource::ToProperties(imgMapCache, useRealFileName) <<
 			Property(prefix + ".visibility.indirect.diffuse.enable")(isVisibleIndirectDiffuse) <<
 			Property(prefix + ".visibility.indirect.glossy.enable")(isVisibleIndirectGlossy) <<
-			Property(prefix + ".visibility.indirect.specular.enable")(isVisibleIndirectSpecular);
+			Property(prefix + ".visibility.indirect.specular.enable")(isVisibleIndirectSpecular) <<
+			Property(prefix + ".visibility.camera.enable")(isVisibleCamera) <<
+			Property(prefix + ".visibility.diffuse.enable")(isVisibleRoleDiffuse) <<
+			Property(prefix + ".visibility.glossy.enable")(isVisibleRoleGlossy) <<
+			Property(prefix + ".visibility.specular.enable")(isVisibleRoleSpecular);
 	return props_ptr;
 }
 

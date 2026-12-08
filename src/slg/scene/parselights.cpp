@@ -470,6 +470,17 @@ LightSourceUPtr Scene::CreateLightSource(const string &name, const luxrays::Prop
 		nils.normalizeTemperature = props.Get(Property(propName + ".temperature.normalize")(false)).Get<bool>();
 	}
 
+	// World split: camera visibility and ray roles (default: visible everywhere)
+	if (lightSource->IsInfinite()) {
+		auto& ils = static_cast<InfiniteLightSource&>(*lightSource);
+
+		ils.SetCameraVisibility(props.Get(Property(propName + ".visibility.camera.enable")(true)).Get<bool>());
+		ils.SetRoleVisibility(
+				props.Get(Property(propName + ".visibility.diffuse.enable")(true)).Get<bool>(),
+				props.Get(Property(propName + ".visibility.glossy.enable")(true)).Get<bool>(),
+				props.Get(Property(propName + ".visibility.specular.enable")(true)).Get<bool>());
+	}
+
 	if (props.IsDefined(propName + ".volume")) {
 		auto& vol = matDefs.GetMaterial(props.Get(propName + ".volume").Get<string>());
 		try {

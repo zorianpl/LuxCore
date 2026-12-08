@@ -334,6 +334,11 @@ void CompiledScene::CompileLights() {
 				(l.IsVisibleIndirectGlossy() ? GLOSSY : NONE) |
 				(l.IsVisibleIndirectSpecular() ? SPECULAR : NONE);
 		oclLight->isDirectLightSamplingEnabled = l.IsDirectLightSamplingEnabled();
+		oclLight->roleVisibility =
+				(l.IsVisibleRoleDiffuse() ? DIFFUSE : NONE) |
+				(l.IsVisibleRoleGlossy() ? GLOSSY : NONE) |
+				(l.IsVisibleRoleSpecular() ? SPECULAR : NONE);
+		oclLight->isVisibleCamera = l.IsVisibleCamera();
 
 		switch (l.GetType()) {
 			case TYPE_TRIANGLE: {
