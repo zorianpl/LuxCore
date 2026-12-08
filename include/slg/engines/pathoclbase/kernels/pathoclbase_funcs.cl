@@ -159,8 +159,11 @@ OPENCL_FORCE_INLINE void GenerateEyePath(
 // World split: is the light visible to this kind of ray (diffuse, glossy, specular) ?
 OPENCL_FORCE_INLINE bool Light_IsVisibleRole(__global const LightSource* restrict lightSource,
 		const BSDFEvent event) {
+	// Same order as LightSource::IsVisibleRole(): mixed diffuse + glossy = diffuse
 	if (event & SPECULAR)
 		return (lightSource->roleVisibility & SPECULAR) != 0;
+	if (event & DIFFUSE)
+		return (lightSource->roleVisibility & DIFFUSE) != 0;
 	if (event & GLOSSY)
 		return (lightSource->roleVisibility & GLOSSY) != 0;
 	return (lightSource->roleVisibility & DIFFUSE) != 0;

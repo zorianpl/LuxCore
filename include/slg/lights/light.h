@@ -94,9 +94,14 @@ public:
 	virtual bool IsVisibleRoleDiffuse() const { return true; }
 	virtual bool IsVisibleRoleGlossy() const { return true; }
 	virtual bool IsVisibleRoleSpecular() const { return true; }
+	// A mixed event (e.g. diffuse + glossy BSDF evaluated for direct light
+	// sampling) counts as diffuse: the main shading of such materials is
+	// lit by the "lighting" role. Sampled glossy rays still see the glossy role.
 	bool IsVisibleRole(const BSDFEvent event) const {
 		if (event & SPECULAR)
 			return IsVisibleRoleSpecular();
+		if (event & DIFFUSE)
+			return IsVisibleRoleDiffuse();
 		if (event & GLOSSY)
 			return IsVisibleRoleGlossy();
 		return IsVisibleRoleDiffuse();
