@@ -245,16 +245,44 @@ void SkyLight3::BakeClouds(float *pixels) const {
 
 	// Sun irradiance at the clouds: disc radiance after the atmosphere times
 	// the disc solid angle (SUN_RADIUS of the model)
+	// The clouds are higher than the observer: they still see the sun when it
+	// is already below the observer horizon (by the horizon dip at the cloud
+	// height). The sun color/strength at the clouds is taken from the model
+	// as seen from the ground at the elevation the sun has above the cloud
+	// local horizon (very red near 0: sunset glow on the cloud bottoms).
+	const double cloudHeight = (double)cloudsParams.height + .5 * (double)cloudsParams.thickness;
+	const double planetRadius = 6378000.0;
+	const double cloudDip = acos(planetRadius / (planetRadius + cloudHeight));
+	const double cloudSunElevation = localSunElevation + cloudDip;
+
 	Spectrum sunIrradiance;
-	if (localSunElevation > 0.0) {
+	if (cloudSunElevation > 0.0) {
+		const double evalElevation = Max(cloudSunElevation, .002);
+		const double ce = cos(evalElevation);
+		const Vector evalDir((float)(ce * cos(localSunAzimuth)), (float)(ce * sin(localSunAzimuth)), (float)sin(evalElevation));
 		const auto params = model->computeParameters(
 			Vector(0.0, 0.0, (double)altitude),
-			Vector((double)localSunDirN.x, (double)localSunDirN.y, (double)localSunDirN.z),
-			localSunElevation, localSunAzimuth, (double)visibility, (double)groundAlbedo);
+			Vector((double)evalDir.x, (double)evalDir.y, (double)evalDir.z),
+			evalElevation, localSunAzimuth, (double)visibility, (double)groundAlbedo);
+		// Reference: the sun at the zenith (almost no atmosphere in between)
+		const auto zenithParams = model->computeParameters(
+			Vector(0.0, 0.0, (double)altitude), Vector(0.0, 0.0, 1.0),
+			.5 * M_PI, localSunAzimuth, (double)visibility, (double)groundAlbedo);
+		// Less air above the clouds: optical depth scaled by the air density
+		// at the cloud height (scale height 8.4 km)
+		const double airScale = exp(-cloudHeight / 8400.0);
+
 		vector<double> channelRadiance(channels);
-		for (u_int i = 0; i < channels; ++i)
-			channelRadiance[i] = model->sunRadiance(params,
-					PragueSkyModelChannelWavelength(i, channelStart, channelWidth));
+		for (u_int i = 0; i < channels; ++i) {
+			const double wavelength = PragueSkyModelChannelWavelength(i, channelStart, channelWidth);
+			const double ground = model->sunRadiance(params, wavelength);
+			const double zenith = model->sunRadiance(zenithParams, wavelength);
+			if (zenith > 0.0 && ground > 0.0) {
+				const double ratio = Min(ground / zenith, 1.0);
+				channelRadiance[i] = zenith * pow(ratio, airScale);
+			} else
+				channelRadiance[i] = ground;
+		}
 		const double sunRadius = 0.004654793;
 		sunIrradiance = scale * PragueSkyModelToSpectrum(&channelRadiance[0], channels, channelStart, channelWidth) *
 				float(M_PI * sunRadius * sunRadius);
@@ -265,6 +293,15 @@ void SkyLight3::BakeClouds(float *pixels) const {
 	const Spectrum ambientTop = cloudsParams.tune.ambient * zenith;
 	const Spectrum ambientBottom = .3f * cloudsParams.tune.ambient * zenith +
 			sunIrradiance * (Max(0.f, localSunDirN.z) * groundAlbedo * float(INV_PI));
+
+	// Direction of the light at the clouds: never more than the cloud horizon
+	// dip below the horizontal (the light reaching the bottoms comes from there)
+	Vector cloudSunDir = localSunDirN;
+	if (cloudSunElevation > 0.0 && localSunElevation < 0.0) {
+		const double ce = cos(localSunElevation);
+		cloudSunDir = Vector((float)(ce * cos(localSunAzimuth)), (float)(ce * sin(localSunAzimuth)),
+				(float)sin(localSunElevation));
+	}
 
 	// Meteorological visibility -> distance at which the haze hides 1/e of
 	// the cloud contrast (Koschmieder)
@@ -282,7 +319,7 @@ void SkyLight3::BakeClouds(float *pixels) const {
 
 			const u_int index = x + y * mapWidth;
 			const Spectrum sky(pixels[index * 3], pixels[index * 3 + 1], pixels[index * 3 + 2]);
-			const Spectrum result = clouds.Composite(localDir, sky, localSunDirN,
+			const Spectrum result = clouds.Composite(localDir, sky, cloudSunDir,
 					sunIrradiance, ambientTop, ambientBottom, hazeDistance, index * 2654435761U);
 
 			pixels[index * 3 + 0] = result.c[0];

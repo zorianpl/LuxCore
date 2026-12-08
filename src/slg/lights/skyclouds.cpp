@@ -243,10 +243,17 @@ float SkyClouds::Density(const float px, const float py, const float h, const bo
 
 float SkyClouds::SunOpticalDepth(const float x, const float y, const float h,
 		const Vector &sunDir) const {
-	// Distance to the top of the layer along the sun direction (flat
-	// approximation, good enough inside a few km thick layer)
-	const float up = Max(sunDir.z, .05f);
-	const float length = Min((params.height + params.thickness - h) / up, 4.f * params.thickness);
+	// Distance to the top (sun above the horizon) or to the base (sun below:
+	// the light enters from the cloud bottom) of the layer along the sun
+	// direction (flat approximation, good enough inside a few km thick layer)
+	float length;
+	if (sunDir.z > .02f)
+		length = (params.height + params.thickness - h) / sunDir.z;
+	else if (sunDir.z < -.002f)
+		length = (h - params.height) / -sunDir.z;
+	else
+		length = 4.f * params.thickness;
+	length = Min(length, 4.f * params.thickness);
 	const float dt = length / SUN_STEPS;
 
 	float od = 0.f;
