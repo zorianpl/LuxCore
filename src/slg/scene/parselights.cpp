@@ -296,6 +296,7 @@ LightSourceUPtr Scene::CreateLightSource(const string &name, const luxrays::Prop
 		// the light distribution)
 		sl->mapWidth = props.Get(Property(propName + ".envmap.width")(2048)).Get<u_int>();
 		sl->mapHeight = props.Get(Property(propName + ".envmap.height")(1024)).Get<u_int>();
+		sl->cloudsParams = SkyCloudsParams::FromProperties(props, propName + ".");
 
 		// Visibility map cache related options
 		sl->useVisibilityMapCache = props.Get(Property(propName + ".visibilitymapcache.enable")(false)).Get<bool>();
@@ -361,6 +362,7 @@ LightSourceUPtr Scene::CreateLightSource(const string &name, const luxrays::Prop
 		sl->groundAlbedo = Clamp(props.Get(
 			std::move(Property(propName + ".groundalbedo")(0.0)),
 			"scene.pragueskymodel.groundalbedo")->Get<double>(), 0.0, 1.0);
+		sl->cloudsParams = SkyCloudsParams::FromProperties(props, propName + ".");
 		sl->relSize = Max(1.0, props.Get(Property(propName + ".relsize")(1.0)).Get<double>());
 		sl->localSunDir = Normalize(props.Get(Property(propName + ".dir")(0.f, 0.f, 1.f)).Get<Vector>());
 

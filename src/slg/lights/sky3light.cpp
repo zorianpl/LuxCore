@@ -82,6 +82,37 @@ Spectrum SkyLight3::ComputeSkyRadiance(const Vector &w) const {
 }
 
 Spectrum SkyLight3::ComputeRadiance(const Vector &w) const {
+	if (!bakedPixels.empty())
+		return LookUpBakedMap(w);
+
+	return ComputeSkyAndGround(w);
+}
+
+Spectrum SkyLight3::LookUpBakedMap(const Vector &w) const {
+	float s, t;
+	ToLatLongMapping(w, &s, &t);
+
+	// Bilinear lookup, texel centers at (x + .5) / W, (y + .5) / H as baked
+	const float fx = s * mapWidth - .5f;
+	const float fy = Clamp(t * mapHeight - .5f, 0.f, mapHeight - 1.f);
+	const int x0 = (int)floorf(fx);
+	const int y0 = Min((int)floorf(fy), (int)mapHeight - 1);
+	const int y1 = Min(y0 + 1, (int)mapHeight - 1);
+	const float ax = fx - x0, ay = fy - y0;
+	const u_int xa = (u_int)((x0 % (int)mapWidth + (int)mapWidth) % (int)mapWidth);
+	const u_int xb = (xa + 1) % mapWidth;
+
+	auto texel = [&](const u_int x, const u_int y) {
+		const float *p = &bakedPixels[(x + y * mapWidth) * 3];
+		return Spectrum(p[0], p[1], p[2]);
+	};
+
+	return Lerp(ay,
+			Lerp(ax, texel(xa, y0), texel(xb, y0)),
+			Lerp(ax, texel(xa, y1), texel(xb, y1)));
+}
+
+Spectrum SkyLight3::ComputeSkyAndGround(const Vector &w) const {
 	if (hasGround && (Dot(w, absoluteUpDir) < 0.f)) {
 		// Lower hemisphere
 		return scaledGroundColor;
@@ -174,6 +205,23 @@ void SkyLight3::Preprocess() {
 		}
 	}
 
+	if (cloudsParams.enable) {
+		BakeClouds(pixels);
+
+		// The distribution follows the clouds too
+		for (int y = 0; y < (int)mapHeight; ++y) {
+			const float sinTheta = sinf(M_PI * (y + .5f) / mapHeight);
+			for (u_int x = 0; x < mapWidth; ++x) {
+				const u_int index = x + y * mapWidth;
+				distributionData[index] = Spectrum(pixels[index * 3],
+						pixels[index * 3 + 1], pixels[index * 3 + 2]).Y() * sinTheta;
+			}
+		}
+
+		bakedPixels.assign(pixels, pixels + mapWidth * mapHeight * 3);
+	} else
+		bakedPixels.clear();
+
 	radianceImageMap->Preprocess();
 
 	skyDistribution = std::make_unique<Distribution2D>(distributionData.data(), mapWidth, mapHeight);
@@ -187,6 +235,61 @@ void SkyLight3::Preprocess() {
 	for (u_int i = 0; i < mapWidth * mapHeight; ++i)
 		meanRadianceY += distributionData[i];
 	meanRadianceY *= sinf(M_PI / (2.f * mapHeight)) / mapWidth;
+}
+
+void SkyLight3::BakeClouds(float *pixels) const {
+	const SkyClouds clouds(cloudsParams, altitude);
+
+	const Vector localSunDirN = Normalize(localSunDir);
+	const Spectrum scale = temperatureScale * gain;
+
+	// Sun irradiance at the clouds: disc radiance after the atmosphere times
+	// the disc solid angle (SUN_RADIUS of the model)
+	Spectrum sunIrradiance;
+	if (localSunElevation > 0.0) {
+		const auto params = model->computeParameters(
+			Vector(0.0, 0.0, (double)altitude),
+			Vector((double)localSunDirN.x, (double)localSunDirN.y, (double)localSunDirN.z),
+			localSunElevation, localSunAzimuth, (double)visibility, (double)groundAlbedo);
+		vector<double> channelRadiance(channels);
+		for (u_int i = 0; i < channels; ++i)
+			channelRadiance[i] = model->sunRadiance(params,
+					PragueSkyModelChannelWavelength(i, channelStart, channelWidth));
+		const double sunRadius = 0.004654793;
+		sunIrradiance = scale * PragueSkyModelToSpectrum(&channelRadiance[0], channels, channelStart, channelWidth) *
+				float(M_PI * sunRadius * sunRadius);
+	}
+
+	// Ambient light: sky above the clouds, ground (lit by the sun) below
+	const Spectrum zenith = scale * ComputeSkyRadiance(absoluteUpDir);
+	const Spectrum ambientTop = cloudsParams.tune.ambient * zenith;
+	const Spectrum ambientBottom = .3f * cloudsParams.tune.ambient * zenith +
+			sunIrradiance * (Max(0.f, localSunDirN.z) * groundAlbedo * float(INV_PI));
+
+	// Meteorological visibility -> distance at which the haze hides 1/e of
+	// the cloud contrast (Koschmieder)
+	const float hazeDistance = visibility * 1000.f / 3.912f;
+
+	const Transform worldToLight = Inverse(lightToWorld);
+	#pragma omp parallel for schedule(dynamic, 1)
+	for (int y = 0; y < (int)mapHeight; ++y) {
+		for (u_int x = 0; x < mapWidth; ++x) {
+			Vector dir;
+			FromLatLongMapping((x + .5f) / mapWidth, (y + .5f) / mapHeight, &dir);
+			const Vector localDir = Normalize(worldToLight * dir);
+			if (localDir.z <= 0.f)
+				continue;
+
+			const u_int index = x + y * mapWidth;
+			const Spectrum sky(pixels[index * 3], pixels[index * 3 + 1], pixels[index * 3 + 2]);
+			const Spectrum result = clouds.Composite(localDir, sky, localSunDirN,
+					sunIrradiance, ambientTop, ambientBottom, hazeDistance, index * 2654435761U);
+
+			pixels[index * 3 + 0] = result.c[0];
+			pixels[index * 3 + 1] = result.c[1];
+			pixels[index * 3 + 2] = result.c[2];
+		}
+	}
 }
 
 void SkyLight3::RegisterRadianceImageMap(ImageMapCache &imgMapCache) {
@@ -406,6 +509,7 @@ PropertiesUPtr SkyLight3::ToProperties(const ImageMapCache &imgMapCache, const b
 	props->Set(Property(prefix + ".ground.autoscale")(hasGroundAutoScale));
 	props->Set(Property(prefix + ".envmap.width")(mapWidth));
 	props->Set(Property(prefix + ".envmap.height")(mapHeight));
+	cloudsParams.ToProperties(*props, prefix + ".");
 
 	props->Set(Property(prefix + ".visibilitymapcache.enable")(useVisibilityMapCache));
 	if (useVisibilityMapCache)

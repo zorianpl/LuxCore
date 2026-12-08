@@ -22,6 +22,7 @@
 #include "slg/lights/light.h"
 #include "slg/lights/visibility/envlightvisibilitycache.h"
 #include "slg/lights/pragueskyutils.h"
+#include "slg/lights/skyclouds.h"
 
 namespace slg {
 
@@ -104,9 +105,19 @@ public:
 	// called)
 	ImageMapPtr radianceMap;
 
+	// Procedural clouds (baked in the radiance map)
+	SkyCloudsParams cloudsParams;
+
 private:
 	luxrays::Spectrum ComputeSkyRadiance(const luxrays::Vector &w) const;
 	luxrays::Spectrum ComputeRadiance(const luxrays::Vector &w) const;
+	luxrays::Spectrum ComputeSkyAndGround(const luxrays::Vector &w) const;
+	luxrays::Spectrum LookUpBakedMap(const luxrays::Vector &w) const;
+	void BakeClouds(float *pixels) const;
+
+	// With clouds, the CPU looks the radiance up in a copy of the baked map
+	// (the clouds are too expensive to evaluate per ray)
+	std::vector<float> bakedPixels;
 
 	// Shared dataset (see GetPragueSkyModel())
 	std::shared_ptr<PragueSkyModel> model;

@@ -117,6 +117,11 @@ void SunLight3::Preprocess() {
 	// light source)
 	color = (temperatureScale * gain / (relSize * relSize)) *
 			PragueSkyModelToSpectrum(&channelRadiance[0], channels, channelStart, channelWidth);
+
+	if (cloudsParams.enable && cloudsParams.sunShadow) {
+		const SkyClouds clouds(cloudsParams, altitude);
+		color *= clouds.Transmittance(localSunDirN);
+	}
 }
 
 void SunLight3::GetPreprocessedData(float *absoluteSunDirData,
@@ -266,6 +271,7 @@ PropertiesUPtr SunLight3::ToProperties(const ImageMapCache &imgMapCache, const b
 	props->Set(Property(prefix + ".altitude")(altitude));
 	props->Set(Property(prefix + ".groundalbedo")(groundAlbedo));
 	props->Set(Property(prefix + ".relsize")(relSize));
+	cloudsParams.ToProperties(*props, prefix + ".");
 
 	return props;
 }

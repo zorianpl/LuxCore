@@ -23,6 +23,7 @@
 
 #include "slg/lights/light.h"
 #include "slg/lights/pragueskyutils.h"
+#include "slg/lights/skyclouds.h"
 
 namespace slg {
 
@@ -77,6 +78,8 @@ public:
 	float cosThetaHorizon;
 
 	std::string datasetFile;
+	// Procedural clouds of the companion sky3 (they dim the sun)
+	SkyCloudsParams cloudsParams;
 	luxrays::Vector localSunDir;
 	float visibility;		// in km
 	float altitude;		// in m
