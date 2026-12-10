@@ -31,6 +31,38 @@
 // To: MK_HIT_NOTHING or MK_HIT_OBJECT or MK_RT_NEXT_VERTEX
 //------------------------------------------------------------------------------
 
+// Performance test (SLG_CUDA_LANE_STATS, set with -D at kernel compile time): on CUDA each
+// micro-kernel counts, per warp, how many threads have a path in its state. Cumulative
+// totals are printed every SLG_LANE_STATS_EVERY iterations. Only for measurements.
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_CUDA_LANE_STATS)
+#define SLG_LANE_STATS_EVERY 200u
+__device__ unsigned long long slgLaneStats[10][3]; // warps launched, warps with work, active threads
+__device__ unsigned int slgLaneIter;
+#define MK_LANE_STATS(k, isActive) { \
+	const unsigned int laneMask = __ballot_sync(0xffffffffu, (isActive)); \
+	if ((threadIdx.x & 31u) == 0u) { \
+		atomicAdd(&slgLaneStats[k][0], 1ull); \
+		if (laneMask) { \
+			atomicAdd(&slgLaneStats[k][1], 1ull); \
+			atomicAdd(&slgLaneStats[k][2], (unsigned long long)__popc(laneMask)); \
+		} \
+	} \
+}
+#define MK_LANE_STATS_PRINT() { \
+	if (gid == 0) { \
+		const unsigned int it = atomicAdd(&slgLaneIter, 1u) + 1u; \
+		if (it % SLG_LANE_STATS_EVERY == 0u) { \
+			for (int k = 0; k < 10; ++k) \
+				printf("SLG_LANES it=%u k=%d warps=%llu busy=%llu lanes=%llu\n", it, k, \
+						slgLaneStats[k][0], slgLaneStats[k][1], slgLaneStats[k][2]); \
+		} \
+	} \
+}
+#else
+#define MK_LANE_STATS(k, isActive)
+#define MK_LANE_STATS_PRINT()
+#endif
+
 // Performance test (SLG_CUDA_LOCAL_TMP, set with -D at kernel compile time):
 // on CUDA the GPUTask temporaries are kernel locals instead of global memory.
 // They are written and read inside one kernel, so locals stay in L1.
@@ -60,6 +92,8 @@ __kernel void AdvancePaths_MK_RT_NEXT_VERTEX(
 	else
 		return;
 #endif
+	MK_LANE_STATS_PRINT();
+	MK_LANE_STATS(0, pathState == MK_RT_NEXT_VERTEX);
 	if (pathState != MK_RT_NEXT_VERTEX)
 		return;
 
@@ -137,6 +171,7 @@ __kernel void AdvancePaths_MK_HIT_NOTHING(
 	else
 		return;
 #endif
+	MK_LANE_STATS(1, pathState == MK_HIT_NOTHING);
 	if (pathState != MK_HIT_NOTHING)
 		return;
 
@@ -227,6 +262,7 @@ __kernel void AdvancePaths_MK_HIT_OBJECT(
 	else
 		return;
 #endif
+	MK_LANE_STATS(2, pathState == MK_HIT_OBJECT);
 	if (pathState != MK_HIT_OBJECT)
 		return;
 
@@ -474,6 +510,7 @@ __kernel void AdvancePaths_MK_RT_DL(
 	else
 		return;
 #endif
+	MK_LANE_STATS(3, pathState == MK_RT_DL);
 	if (pathState != MK_RT_DL)
 		return;
 
@@ -588,6 +625,7 @@ __kernel void AdvancePaths_MK_DL_ILLUMINATE(
 	else
 		return;
 #endif
+	MK_LANE_STATS(4, pathState == MK_DL_ILLUMINATE);
 	if (pathState != MK_DL_ILLUMINATE)
 		return;
 
@@ -669,6 +707,7 @@ __kernel void AdvancePaths_MK_DL_SAMPLE_BSDF(
 	else
 		return;
 #endif
+	MK_LANE_STATS(5, pathState == MK_DL_SAMPLE_BSDF);
 	if (pathState != MK_DL_SAMPLE_BSDF)
 		return;
 
@@ -751,6 +790,7 @@ __kernel void AdvancePaths_MK_GENERATE_NEXT_VERTEX_RAY(
 	else
 		return;
 #endif
+	MK_LANE_STATS(6, pathState == MK_GENERATE_NEXT_VERTEX_RAY);
 	if (pathState != MK_GENERATE_NEXT_VERTEX_RAY)
 		return;
 
@@ -909,6 +949,7 @@ __kernel void AdvancePaths_MK_SPLAT_SAMPLE(
 	else
 		return;
 #endif
+	MK_LANE_STATS(7, pathState == MK_SPLAT_SAMPLE);
 	if (pathState != MK_SPLAT_SAMPLE)
 		return;
 
@@ -1011,6 +1052,7 @@ __kernel void AdvancePaths_MK_NEXT_SAMPLE(
 	else
 		return;
 #endif
+	MK_LANE_STATS(8, pathState == MK_NEXT_SAMPLE);
 	if (pathState != MK_NEXT_SAMPLE)
 		return;
 
@@ -1076,6 +1118,7 @@ __kernel void AdvancePaths_MK_GENERATE_CAMERA_RAY(
 	else
 		return;
 #endif
+	MK_LANE_STATS(9, pathState == MK_GENERATE_CAMERA_RAY);
 	if (pathState != MK_GENERATE_CAMERA_RAY)
 		return;
 
