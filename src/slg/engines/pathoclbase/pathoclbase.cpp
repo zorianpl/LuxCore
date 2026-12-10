@@ -92,8 +92,8 @@ PathOCLBaseRenderEngine::PathOCLBaseRenderEngine(RenderConfigRef rcfg,
 				}
 			}
 
-			// Test option: LUXCORE_SORT=1|2 sorts the paths before MK_GENERATE_NEXT_VERTEX_RAY
-			// (1 = by state, 2 = by state and material). Used only for performance measurements.
+			// Test option: LUXCORE_SORT=<bit mask> compacts the paths before selected micro-kernels
+			// (bits listed in pathoclbase_kernels_micro.cl). Used only for performance measurements.
 			if (const char *sortMode = std::getenv("LUXCORE_SORT")) {
 				compileOpts.push_back(std::string("-DSLG_SORT_MODE=") + sortMode);
 				SLG_LOG("[" << devs[i]->GetName() << "] Path sort mode: " << sortMode);

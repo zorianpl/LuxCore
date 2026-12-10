@@ -74,39 +74,60 @@ __device__ unsigned int slgLaneIter;
 #define GPUTASK_TMP(task, name) (&(task)->name)
 #endif
 
-// Performance test (SLG_SORT_MODE, set with -D at kernel compile time, CUDA only):
-// before MK_GENERATE_NEXT_VERTEX_RAY the paths are reordered with a counting sort,
-// so each warp gets paths in that state (mode 1) and with the same material (mode 2).
-// The kernel then reads the sorted index through get_global_id(0). Only for measurements.
+// Performance test (SLG_SORT_MODE = bit mask, set with -D at kernel compile time, CUDA only):
+// before the selected micro-kernels the paths are compacted with a 2-key counting sort,
+// so the first warps get only paths in the kernel state (full warps, no idle threads).
+// The kernel reads the sorted index through get_global_id(0). Only for measurements.
+// Bits: 1 GENERATE_NEXT_VERTEX_RAY, 2 RT_NEXT_VERTEX, 4 DL_SAMPLE_BSDF, 8 RT_DL,
+// 16 DL_ILLUMINATE, 32 HIT_OBJECT
 #if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_SORT_MODE)
 #define SLG_SORT_MAX 4194304u
-#define SLG_SORT_KEYS 1024u
 __device__ unsigned int slgSortIdx[SLG_SORT_MAX];
-__device__ unsigned int slgSortCounts[SLG_SORT_KEYS];
-__device__ unsigned int slgSortOffsets[SLG_SORT_KEYS];
+__device__ unsigned int slgSortCounts[2];
+__device__ unsigned int slgSortOffsets[2];
 
-__forceinline__ unsigned int SlgSortKey(__global GPUTaskState *tasksState, const unsigned int t) {
-	if (tasksState[t].state != MK_GENERATE_NEXT_VERTEX_RAY)
-		return SLG_SORT_KEYS - 1u;
-#if (SLG_SORT_MODE == 2)
-	return min(tasksState[t].bsdf.materialIndex, SLG_SORT_KEYS - 2u);
-#else
-	return 0u;
-#endif
-}
-
-// Count paths per key (warp-aggregated atomics)
-__kernel void AdvancePaths_SORT_HISTOGRAM(
-		KERNEL_ARGS
-		) {
+// Key 0 = path in the kernel state, 1 = any other path
+__forceinline__ void SlgSortHistogram(__global GPUTaskState *tasksState, const PathState target) {
 	const unsigned int t = blockIdx.x * blockDim.x + threadIdx.x;
-	const unsigned int key = SlgSortKey(tasksState, t);
-	const unsigned int mask = __activemask();
-	const unsigned int peers = __match_any_sync(mask, key);
-	const unsigned int leader = __ffs(peers) - 1u;
-	if ((threadIdx.x & 31u) == leader)
-		atomicAdd(&slgSortCounts[key], __popc(peers));
+	const unsigned int active = __ballot_sync(0xffffffffu, tasksState[t].state == target);
+	if ((threadIdx.x & 31u) == 0u) {
+		const unsigned int n = __popc(active);
+		if (n)
+			atomicAdd(&slgSortCounts[0], n);
+		if (n != 32u)
+			atomicAdd(&slgSortCounts[1], 32u - n);
+	}
 }
+
+__forceinline__ void SlgSortScatter(__global GPUTaskState *tasksState, const PathState target) {
+	const unsigned int t = blockIdx.x * blockDim.x + threadIdx.x;
+	const bool isActive = (tasksState[t].state == target);
+	const unsigned int active = __ballot_sync(0xffffffffu, isActive);
+	const unsigned int lane = threadIdx.x & 31u;
+	const unsigned int n = __popc(active);
+	unsigned int base0 = 0u, base1 = 0u;
+	if (lane == 0u) {
+		if (n)
+			base0 = atomicAdd(&slgSortOffsets[0], n);
+		if (n != 32u)
+			base1 = atomicAdd(&slgSortOffsets[1], 32u - n);
+	}
+	base0 = __shfl_sync(0xffffffffu, base0, 0);
+	base1 = __shfl_sync(0xffffffffu, base1, 0);
+	const unsigned int below = (1u << lane) - 1u;
+	slgSortIdx[isActive ? (base0 + __popc(active & below)) : (base1 + __popc(~active & below))] = t;
+}
+
+#define SLG_SORT_KERNELS(NAME, STATE) \
+__kernel void AdvancePaths_SORT_HIST_##NAME(KERNEL_ARGS) { SlgSortHistogram(tasksState, STATE); } \
+__kernel void AdvancePaths_SORT_SCATTER_##NAME(KERNEL_ARGS) { SlgSortScatter(tasksState, STATE); }
+
+SLG_SORT_KERNELS(GENERATE_NEXT_VERTEX_RAY, MK_GENERATE_NEXT_VERTEX_RAY)
+SLG_SORT_KERNELS(RT_NEXT_VERTEX, MK_RT_NEXT_VERTEX)
+SLG_SORT_KERNELS(DL_SAMPLE_BSDF, MK_DL_SAMPLE_BSDF)
+SLG_SORT_KERNELS(RT_DL, MK_RT_DL)
+SLG_SORT_KERNELS(DL_ILLUMINATE, MK_DL_ILLUMINATE)
+SLG_SORT_KERNELS(HIT_OBJECT, MK_HIT_OBJECT)
 
 // Counts to start offsets (one thread), clear counts, switch the sorted index on
 __kernel void AdvancePaths_SORT_SCAN(
@@ -114,31 +135,11 @@ __kernel void AdvancePaths_SORT_SCAN(
 		) {
 	if (blockIdx.x * blockDim.x + threadIdx.x != 0)
 		return;
-	unsigned int sum = 0u;
-	for (unsigned int k = 0u; k < SLG_SORT_KEYS; ++k) {
-		const unsigned int c = slgSortCounts[k];
-		slgSortOffsets[k] = sum;
-		sum += c;
-		slgSortCounts[k] = 0u;
-	}
+	slgSortOffsets[0] = 0u;
+	slgSortOffsets[1] = slgSortCounts[0];
+	slgSortCounts[0] = 0u;
+	slgSortCounts[1] = 0u;
 	slgSortIdxPtr = slgSortIdx;
-}
-
-// Write every path index to its place (warp-aggregated atomics)
-__kernel void AdvancePaths_SORT_SCATTER(
-		KERNEL_ARGS
-		) {
-	const unsigned int t = blockIdx.x * blockDim.x + threadIdx.x;
-	const unsigned int key = SlgSortKey(tasksState, t);
-	const unsigned int mask = __activemask();
-	const unsigned int peers = __match_any_sync(mask, key);
-	const unsigned int lane = threadIdx.x & 31u;
-	const unsigned int leader = __ffs(peers) - 1u;
-	unsigned int base = 0u;
-	if (lane == leader)
-		base = atomicAdd(&slgSortOffsets[key], __popc(peers));
-	base = __shfl_sync(mask, base, leader);
-	slgSortIdx[base + __popc(peers & ((1u << lane) - 1u))] = t;
 }
 
 // Switch the sorted index off (one thread)

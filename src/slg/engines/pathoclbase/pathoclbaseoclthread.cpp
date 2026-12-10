@@ -127,10 +127,13 @@ PathOCLBaseOCLRenderThread::PathOCLBaseOCLRenderThread(const u_int index,
 	advancePathsKernel_MK_SPLAT_SAMPLE = nullptr;
 	advancePathsKernel_MK_NEXT_SAMPLE = nullptr;
 	advancePathsKernel_MK_GENERATE_CAMERA_RAY = nullptr;
-	sortKernel_HISTOGRAM = nullptr;
+	for (u_int i = 0; i < 6; ++i) {
+		sortKernel_HIST[i] = nullptr;
+		sortKernel_SCATTER[i] = nullptr;
+	}
 	sortKernel_SCAN = nullptr;
-	sortKernel_SCATTER = nullptr;
 	sortKernel_OFF = nullptr;
+	sortMask = 0;
 
 	initKernelArgsCount  = 0;
 
@@ -158,9 +161,11 @@ PathOCLBaseOCLRenderThread::~PathOCLBaseOCLRenderThread() {
 	delete advancePathsKernel_MK_SPLAT_SAMPLE;
 	delete advancePathsKernel_MK_NEXT_SAMPLE;
 	delete advancePathsKernel_MK_GENERATE_CAMERA_RAY;
-	delete sortKernel_HISTOGRAM;
+	for (u_int i = 0; i < 6; ++i) {
+		delete sortKernel_HIST[i];
+		delete sortKernel_SCATTER[i];
+	}
 	delete sortKernel_SCAN;
-	delete sortKernel_SCATTER;
 	delete sortKernel_OFF;
 
 	delete[] gpuTaskStats;

@@ -350,11 +350,22 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 		if (renderEngine->taskCount > 4194304u) {
 			SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort disabled: task count above 4194304");
 		} else {
-			CompileKernel(intersectionDevice, program, &sortKernel_HISTOGRAM, &workGroupSize, "AdvancePaths_SORT_HISTOGRAM");
-			CompileKernel(intersectionDevice, program, &sortKernel_SCAN, &workGroupSize, "AdvancePaths_SORT_SCAN");
-			CompileKernel(intersectionDevice, program, &sortKernel_SCATTER, &workGroupSize, "AdvancePaths_SORT_SCATTER");
-			CompileKernel(intersectionDevice, program, &sortKernel_OFF, &workGroupSize, "AdvancePaths_SORT_OFF");
-			SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort kernels enabled");
+			static const char *sortNames[6] = { "GENERATE_NEXT_VERTEX_RAY", "RT_NEXT_VERTEX",
+				"DL_SAMPLE_BSDF", "RT_DL", "DL_ILLUMINATE", "HIT_OBJECT" };
+			sortMask = (u_int)std::strtoul(std::getenv("LUXCORE_SORT"), nullptr, 10) & 63u;
+			for (u_int i = 0; i < 6; ++i) {
+				if (sortMask & (1u << i)) {
+					CompileKernel(intersectionDevice, program, &sortKernel_HIST[i], &workGroupSize,
+							std::string("AdvancePaths_SORT_HIST_") + sortNames[i]);
+					CompileKernel(intersectionDevice, program, &sortKernel_SCATTER[i], &workGroupSize,
+							std::string("AdvancePaths_SORT_SCATTER_") + sortNames[i]);
+				}
+			}
+			if (sortMask) {
+				CompileKernel(intersectionDevice, program, &sortKernel_SCAN, &workGroupSize, "AdvancePaths_SORT_SCAN");
+				CompileKernel(intersectionDevice, program, &sortKernel_OFF, &workGroupSize, "AdvancePaths_SORT_OFF");
+				SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort kernels enabled, mask " << sortMask);
+			}
 		}
 	}
 
@@ -504,10 +515,14 @@ void PathOCLBaseOCLRenderThread::SetAllAdvancePathsKernelArgs(const u_int filmIn
 		SetAdvancePathsKernelArgs(advancePathsKernel_MK_NEXT_SAMPLE, filmIndex);
 	if (advancePathsKernel_MK_GENERATE_CAMERA_RAY)
 		SetAdvancePathsKernelArgs(advancePathsKernel_MK_GENERATE_CAMERA_RAY, filmIndex);
-	if (sortKernel_HISTOGRAM) {
-		SetAdvancePathsKernelArgs(sortKernel_HISTOGRAM, filmIndex);
+	for (u_int i = 0; i < 6; ++i) {
+		if (sortKernel_HIST[i]) {
+			SetAdvancePathsKernelArgs(sortKernel_HIST[i], filmIndex);
+			SetAdvancePathsKernelArgs(sortKernel_SCATTER[i], filmIndex);
+		}
+	}
+	if (sortKernel_SCAN) {
 		SetAdvancePathsKernelArgs(sortKernel_SCAN, filmIndex);
-		SetAdvancePathsKernelArgs(sortKernel_SCATTER, filmIndex);
 		SetAdvancePathsKernelArgs(sortKernel_OFF, filmIndex);
 	}
 }
@@ -533,35 +548,56 @@ void PathOCLBaseOCLRenderThread::SetKernelArgs() {
 	SetInitKernelArgs(0);
 }
 
+// Test option LUXCORE_SORT (CUDA only, performance measurements)
+void PathOCLBaseOCLRenderThread::EnqueueSortBefore(const u_int index) {
+	if (!sortKernel_HIST[index])
+		return;
+	const u_int taskCount = renderEngine->taskCount;
+	intersectionDevice->EnqueueKernel(sortKernel_HIST[index],
+			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	intersectionDevice->EnqueueKernel(sortKernel_SCAN,
+			HardwareDeviceRange(advancePathsWorkGroupSize), HardwareDeviceRange(advancePathsWorkGroupSize));
+	intersectionDevice->EnqueueKernel(sortKernel_SCATTER[index],
+			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+}
+
+void PathOCLBaseOCLRenderThread::EnqueueSortAfter(const u_int index) {
+	if (!sortKernel_HIST[index])
+		return;
+	intersectionDevice->EnqueueKernel(sortKernel_OFF,
+			HardwareDeviceRange(advancePathsWorkGroupSize), HardwareDeviceRange(advancePathsWorkGroupSize));
+}
+
 void PathOCLBaseOCLRenderThread::EnqueueAdvancePathsKernel() {
 	const u_int taskCount = renderEngine->taskCount;
 
 	// Micro kernels version
+	EnqueueSortBefore(1);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_RT_NEXT_VERTEX,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortAfter(1);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_HIT_NOTHING,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortBefore(5);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_HIT_OBJECT,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortAfter(5);
+	EnqueueSortBefore(3);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_RT_DL,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortAfter(3);
+	EnqueueSortBefore(4);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_DL_ILLUMINATE,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortAfter(4);
+	EnqueueSortBefore(2);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_DL_SAMPLE_BSDF,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
-	if (sortKernel_HISTOGRAM) {
-		intersectionDevice->EnqueueKernel(sortKernel_HISTOGRAM,
-				HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
-		intersectionDevice->EnqueueKernel(sortKernel_SCAN,
-				HardwareDeviceRange(advancePathsWorkGroupSize), HardwareDeviceRange(advancePathsWorkGroupSize));
-		intersectionDevice->EnqueueKernel(sortKernel_SCATTER,
-				HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
-	}
+	EnqueueSortAfter(2);
+	EnqueueSortBefore(0);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_GENERATE_NEXT_VERTEX_RAY,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
-	if (sortKernel_OFF)
-		intersectionDevice->EnqueueKernel(sortKernel_OFF,
-				HardwareDeviceRange(advancePathsWorkGroupSize), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortAfter(0);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_SPLAT_SAMPLE,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_NEXT_SAMPLE,
