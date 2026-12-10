@@ -81,6 +81,17 @@ PathOCLBaseRenderEngine::PathOCLBaseRenderEngine(RenderConfigRef rcfg,
 			vector<string> compileOpts;
 			compileOpts.push_back("--use_fast_math");
 
+			// Test option: extra NVRTC options from the environment, separated by spaces
+			// (for example LUXCORE_CUDA_OPTS="--maxrregcount=168"). Used only for performance measurements.
+			if (const char *extraOpts = std::getenv("LUXCORE_CUDA_OPTS")) {
+				std::istringstream extraStream(extraOpts);
+				std::string opt;
+				while (extraStream >> opt) {
+					compileOpts.push_back(opt);
+					SLG_LOG("[" << dev.GetName() << "] Extra CUDA compile option: " << opt);
+				}
+			}
+
 			hwDev->SetAdditionalCompileOpts(compileOpts);
 		}
 	}
