@@ -371,13 +371,17 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 					advancePathsKernel_MK_GENERATE_NEXT_VERTEX_RAY, advancePathsKernel_MK_RT_NEXT_VERTEX,
 					advancePathsKernel_MK_DL_SAMPLE_BSDF, advancePathsKernel_MK_RT_DL,
 					advancePathsKernel_MK_DL_ILLUMINATE, advancePathsKernel_MK_HIT_OBJECT };
+				u_int marked = 0;
 				for (u_int i = 0; i < 6; ++i) {
 					if (sortMask & (1u << i)) {
 						CUDADeviceKernel *k = dynamic_cast<CUDADeviceKernel *>(sortedKernels[i]);
-						if (k)
+						if (k) {
 							k->SetDynamicSharedMemBytes(16);
+							++marked;
+						}
 					}
 				}
+				SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort: sorted kernels marked: " << marked);
 #endif
 				SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort kernels enabled, mask " << sortMask);
 			}
