@@ -88,7 +88,7 @@ PathOCLBaseRenderEngine::PathOCLBaseRenderEngine(RenderConfigRef rcfg,
 				std::string opt;
 				while (extraStream >> opt) {
 					compileOpts.push_back(opt);
-					SLG_LOG("[" << dev.GetName() << "] Extra CUDA compile option: " << opt);
+					SLG_LOG("[" << devs[i]->GetName() << "] Extra CUDA compile option: " << opt);
 				}
 			}
 
