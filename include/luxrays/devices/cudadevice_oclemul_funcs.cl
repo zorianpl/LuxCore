@@ -30,9 +30,20 @@
 // get_global_id()
 //------------------------------------------------------------------------------
 
+#if defined(SLG_SORT_MODE)
+// Performance test (SLG_SORT_MODE, set with -D at kernel compile time): when this pointer
+// is set, get_global_id(0) returns a sorted path index (see pathoclbase_kernels_micro.cl).
+// It is set only while one sorted micro-kernel runs. Only for measurements.
+__device__ unsigned int *slgSortIdxPtr;
+#endif
+
 __forceinline__ size_t get_global_id(const uint dimIndex) {
 	switch (dimIndex) {
 		case 0:
+#if defined(SLG_SORT_MODE)
+			if (slgSortIdxPtr)
+				return slgSortIdxPtr[blockIdx.x * blockDim.x + threadIdx.x];
+#endif
 			return blockIdx.x * blockDim.x + threadIdx.x;
 		case 1:
 			return blockIdx.y * blockDim.y + threadIdx.y;

@@ -281,6 +281,11 @@ protected:
 	luxrays::HardwareDeviceKernel *advancePathsKernel_MK_SPLAT_SAMPLE;
 	luxrays::HardwareDeviceKernel *advancePathsKernel_MK_NEXT_SAMPLE;
 	luxrays::HardwareDeviceKernel *advancePathsKernel_MK_GENERATE_CAMERA_RAY;
+	// Test option LUXCORE_SORT (CUDA only, performance measurements)
+	luxrays::HardwareDeviceKernel *sortKernel_HISTOGRAM;
+	luxrays::HardwareDeviceKernel *sortKernel_SCAN;
+	luxrays::HardwareDeviceKernel *sortKernel_SCATTER;
+	luxrays::HardwareDeviceKernel *sortKernel_OFF;
 	size_t advancePathsWorkGroupSize;
 
 	slg::ocl::pathoclbase::GPUTaskStats *gpuTaskStats;
