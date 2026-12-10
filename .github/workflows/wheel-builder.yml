@@ -438,7 +438,7 @@ jobs:
   # (Colab / vast.ai) can download it without logging in to GitHub
   release-azr:
     needs: [build-wheels]
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/cuda-sort-ci' }}
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/cuda-sort-ci') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -453,7 +453,7 @@ jobs:
         with:
           tag_name: sort-test-${{ github.sha }}
           target_commitish: ${{ github.sha }}
-          name: "Path sort test (LUXCORE_SORT) - Linux wheel ${{ github.sha }}"
+          name: "Path sort test (LUXCORE_SORT) - Linux wheel ${{ github.ref_name }} ${{ github.sha }}"
           body: "Test build: path sorting by state before selected CUDA micro-kernels (env LUXCORE_SORT, bit mask). Without LUXCORE_SORT it renders like the official build. Not an official LuxCore release."
           prerelease: true
           files: dist/*.whl
