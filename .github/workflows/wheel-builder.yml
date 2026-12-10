@@ -433,3 +433,27 @@ jobs:
         uses: actions/attest-build-provenance@v3
         with:
           subject-path: ${{ github.workspace }}/dist/*
+
+  # AZR test build: publish the Linux wheel as a pre-release, so a cloud machine
+  # (Colab / vast.ai) can download it without logging in to GitHub
+  release-azr:
+    needs: [build-wheels]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/cuda-sort-ci' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: cibw-wheels-*
+          path: dist
+          merge-multiple: true
+      - name: Publish pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: sort-test-${{ github.sha }}
+          target_commitish: ${{ github.sha }}
+          name: "Path sort test (LUXCORE_SORT) - Linux wheel ${{ github.sha }}"
+          body: "Test build: path sorting by state before selected CUDA micro-kernels (env LUXCORE_SORT, bit mask). Without LUXCORE_SORT it renders like the official build. Not an official LuxCore release."
+          prerelease: true
+          files: dist/*.whl
