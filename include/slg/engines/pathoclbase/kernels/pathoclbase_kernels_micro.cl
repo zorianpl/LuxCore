@@ -31,6 +31,17 @@
 // To: MK_HIT_NOTHING or MK_HIT_OBJECT or MK_RT_NEXT_VERTEX
 //------------------------------------------------------------------------------
 
+// Performance test (SLG_CUDA_LOCAL_TMP, set with -D at kernel compile time):
+// on CUDA the GPUTask temporaries are kernel locals instead of global memory.
+// They are written and read inside one kernel, so locals stay in L1.
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_CUDA_LOCAL_TMP)
+#define GPUTASK_TMP_DECL(type, name) type name##Local
+#define GPUTASK_TMP(task, name) (&name##Local)
+#else
+#define GPUTASK_TMP_DECL(type, name)
+#define GPUTASK_TMP(task, name) (&(task)->name)
+#endif
+
 __kernel void AdvancePaths_MK_RT_NEXT_VERTEX(
 		KERNEL_ARGS
 		) {
@@ -73,11 +84,12 @@ __kernel void AdvancePaths_MK_RT_NEXT_VERTEX(
 	taskState->seedPassThroughEvent = seedPassThroughEvent;
 
 	int throughShadowTransparency = taskState->throughShadowTransparency;
+	GPUTASK_TMP_DECL(HitPoint, tmpHitPoint);
 	const bool continueToTrace = Scene_Intersect(taskConfig,
 			EYE_RAY | ((pathInfo->depth.depth == 0) ? CAMERA_RAY : INDIRECT_RAY),
 			&throughShadowTransparency,
 			&pathInfo->volume,
-			&tasks[gid].tmpHitPoint,
+			GPUTASK_TMP(&tasks[gid], tmpHitPoint),
 			passThroughEvent,
 			&rays[gid], &rayHits[gid], &taskState->bsdf,
 			&connectionThroughput, VLOAD3F(taskState->throughput.c),
@@ -487,14 +499,16 @@ __kernel void AdvancePaths_MK_RT_DL(
 	taskDirectLight->seedPassThroughEvent = seedPassThroughEvent;
 
 	int throughShadowTransparency = taskDirectLight->throughShadowTransparency;
+	GPUTASK_TMP_DECL(HitPoint, tmpHitPoint);
+	GPUTASK_TMP_DECL(BSDF, tmpBsdf);
 	const bool continueToTrace =
 		Scene_Intersect(taskConfig,
 			EYE_RAY | SHADOW_RAY,
 			&throughShadowTransparency,
 			&directLightVolInfos[gid],
-			&task->tmpHitPoint,
+			GPUTASK_TMP(task, tmpHitPoint),
 			passThroughEvent,
-			&rays[gid], &rayHits[gid], &task->tmpBsdf,
+			&rays[gid], &rayHits[gid], GPUTASK_TMP(task, tmpBsdf),
 			&connectionThroughput, WHITE,
 			NULL,
 			true
@@ -605,13 +619,14 @@ __kernel void AdvancePaths_MK_DL_ILLUMINATE(
 	// It will set eventually to true if the light is visible
 	taskDirectLight->directLightResult = NOT_VISIBLE;
 
+	GPUTASK_TMP_DECL(HitPoint, tmpHitPoint);
 	if (!BSDF_IsDelta(bsdf
 			MATERIALS_PARAM) &&
 			DirectLight_Illuminate(
 				bsdf,
 				&rays[gid],
 				worldCenterX, worldCenterY, worldCenterZ, worldRadius,
-				&task->tmpHitPoint,
+				GPUTASK_TMP(task, tmpHitPoint),
 				rays[gid].time,
 				Sampler_GetSample(taskConfig, sampleOffset + IDX_DIRECTLIGHT_X SAMPLER_PARAM),
 				Sampler_GetSample(taskConfig, sampleOffset + IDX_DIRECTLIGHT_Y SAMPLER_PARAM),
@@ -674,12 +689,13 @@ __kernel void AdvancePaths_MK_DL_SAMPLE_BSDF(
 	// End of variables setup
 	//--------------------------------------------------------------------------
 
+	GPUTASK_TMP_DECL(PathDepthInfo, tmpPathDepthInfo);
 	if (DirectLight_BSDFSampling(
 			taskConfig,
 			&tasksDirectLight[gid].illumInfo,
 			rays[gid].time, sampleResult->lastPathVertex,
 			pathInfo,
-			&task->tmpPathDepthInfo,
+			GPUTASK_TMP(task, tmpPathDepthInfo),
 			&taskState->bsdf,
 			VLOAD3F(&rays[gid].d.x)
 			LIGHTS_PARAM)) {
