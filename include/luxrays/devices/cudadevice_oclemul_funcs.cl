@@ -31,18 +31,27 @@
 //------------------------------------------------------------------------------
 
 #if defined(SLG_SORT_MODE)
-// Performance test (SLG_SORT_MODE, set with -D at kernel compile time): when this pointer
-// is set, get_global_id(0) returns a sorted path index (see pathoclbase_kernels_micro.cl).
-// It is set only while one sorted micro-kernel runs. Only for measurements.
-__device__ unsigned int *slgSortIdxPtr;
+// Performance test (SLG_SORT_MODE, set with -D at kernel compile time): sorted micro-kernels
+// are launched with a small dynamic shared memory size (see CUDADeviceKernel::SetDynamicSharedMemBytes()).
+// Then get_global_id(0) returns the sorted path index (see pathoclbase_kernels_micro.cl).
+// %dynamic_smem_size is a special register: no memory read in the other kernels.
+// Only for measurements.
+#define SLG_SORT_MAX 4194304u
+__device__ unsigned int slgSortIdx[SLG_SORT_MAX];
+
+__forceinline__ unsigned int SlgDynamicSharedMemSize() {
+	unsigned int size;
+	asm("mov.u32 %0, %%dynamic_smem_size;" : "=r"(size));
+	return size;
+}
 #endif
 
 __forceinline__ size_t get_global_id(const uint dimIndex) {
 	switch (dimIndex) {
 		case 0:
 #if defined(SLG_SORT_MODE)
-			if (slgSortIdxPtr)
-				return slgSortIdxPtr[blockIdx.x * blockDim.x + threadIdx.x];
+			if (SlgDynamicSharedMemSize())
+				return slgSortIdx[blockIdx.x * blockDim.x + threadIdx.x];
 #endif
 			return blockIdx.x * blockDim.x + threadIdx.x;
 		case 1:

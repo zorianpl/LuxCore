@@ -26,6 +26,7 @@
 #include "luxrays/core/geometry/transform.h"
 #include "luxrays/utils/ocl.h"
 #include "luxrays/devices/ocldevice.h"
+#include "luxrays/devices/cudadevice.h"
 #include "luxrays/kernels/kernels.h"
 
 #include "luxcore/cfg.h"
@@ -363,7 +364,21 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 			}
 			if (sortMask) {
 				CompileKernel(intersectionDevice, program, &sortKernel_SCAN, &workGroupSize, "AdvancePaths_SORT_SCAN");
-				CompileKernel(intersectionDevice, program, &sortKernel_OFF, &workGroupSize, "AdvancePaths_SORT_OFF");
+#if !defined(LUXRAYS_DISABLE_CUDA)
+				// Sorted micro-kernels are launched with 16 bytes of dynamic shared memory:
+				// get_global_id(0) then reads the sorted index (see cudadevice_oclemul_funcs.cl)
+				HardwareDeviceKernel *sortedKernels[6] = {
+					advancePathsKernel_MK_GENERATE_NEXT_VERTEX_RAY, advancePathsKernel_MK_RT_NEXT_VERTEX,
+					advancePathsKernel_MK_DL_SAMPLE_BSDF, advancePathsKernel_MK_RT_DL,
+					advancePathsKernel_MK_DL_ILLUMINATE, advancePathsKernel_MK_HIT_OBJECT };
+				for (u_int i = 0; i < 6; ++i) {
+					if (sortMask & (1u << i)) {
+						CUDADeviceKernel *k = dynamic_cast<CUDADeviceKernel *>(sortedKernels[i]);
+						if (k)
+							k->SetDynamicSharedMemBytes(16);
+					}
+				}
+#endif
 				SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort kernels enabled, mask " << sortMask);
 			}
 		}
@@ -521,10 +536,8 @@ void PathOCLBaseOCLRenderThread::SetAllAdvancePathsKernelArgs(const u_int filmIn
 			SetAdvancePathsKernelArgs(sortKernel_SCATTER[i], filmIndex);
 		}
 	}
-	if (sortKernel_SCAN) {
+	if (sortKernel_SCAN)
 		SetAdvancePathsKernelArgs(sortKernel_SCAN, filmIndex);
-		SetAdvancePathsKernelArgs(sortKernel_OFF, filmIndex);
-	}
 }
 
 void PathOCLBaseOCLRenderThread::SetKernelArgs() {
@@ -564,8 +577,7 @@ void PathOCLBaseOCLRenderThread::EnqueueSortBefore(const u_int index) {
 void PathOCLBaseOCLRenderThread::EnqueueSortAfter(const u_int index) {
 	if (!sortKernel_HIST[index])
 		return;
-	intersectionDevice->EnqueueKernel(sortKernel_OFF,
-			HardwareDeviceRange(advancePathsWorkGroupSize), HardwareDeviceRange(advancePathsWorkGroupSize));
+	// Nothing to do: the sorted kernel is marked by its launch (dynamic shared memory)
 }
 
 void PathOCLBaseOCLRenderThread::EnqueueAdvancePathsKernel() {

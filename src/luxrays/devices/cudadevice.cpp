@@ -399,7 +399,7 @@ void CUDADevice::EnqueueKernel(HardwareDeviceKernel *kernel,
 	CHECK_CUDA_ERROR(cuLaunchKernel(cudaDeviceKernel->cudaKernel,
 			blockX, blockY, blockZ,  // blocks
 			threadX, threadY, threadZ,  // threads
-			0, 0,
+			cudaDeviceKernel->dynamicSharedMemBytes, 0,
 			&cudaDeviceKernel->args[0],
 			nullptr));
 }

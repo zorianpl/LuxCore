@@ -77,12 +77,12 @@ __device__ unsigned int slgLaneIter;
 // Performance test (SLG_SORT_MODE = bit mask, set with -D at kernel compile time, CUDA only):
 // before the selected micro-kernels the paths are compacted with a 2-key counting sort,
 // so the first warps get only paths in the kernel state (full warps, no idle threads).
-// The kernel reads the sorted index through get_global_id(0). Only for measurements.
+// The kernel reads the sorted index through get_global_id(0) (it is launched with dynamic
+// shared memory > 0, see cudadevice_oclemul_funcs.cl). Only for measurements.
 // Bits: 1 GENERATE_NEXT_VERTEX_RAY, 2 RT_NEXT_VERTEX, 4 DL_SAMPLE_BSDF, 8 RT_DL,
 // 16 DL_ILLUMINATE, 32 HIT_OBJECT
 #if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_SORT_MODE)
-#define SLG_SORT_MAX 4194304u
-__device__ unsigned int slgSortIdx[SLG_SORT_MAX];
+// slgSortIdx[] is declared in cudadevice_oclemul_funcs.cl (read by get_global_id())
 __device__ unsigned int slgSortCounts[2];
 __device__ unsigned int slgSortOffsets[2];
 
@@ -129,7 +129,7 @@ SLG_SORT_KERNELS(RT_DL, MK_RT_DL)
 SLG_SORT_KERNELS(DL_ILLUMINATE, MK_DL_ILLUMINATE)
 SLG_SORT_KERNELS(HIT_OBJECT, MK_HIT_OBJECT)
 
-// Counts to start offsets (one thread), clear counts, switch the sorted index on
+// Counts to start offsets (one thread), clear counts
 __kernel void AdvancePaths_SORT_SCAN(
 		KERNEL_ARGS
 		) {
@@ -139,15 +139,6 @@ __kernel void AdvancePaths_SORT_SCAN(
 	slgSortOffsets[1] = slgSortCounts[0];
 	slgSortCounts[0] = 0u;
 	slgSortCounts[1] = 0u;
-	slgSortIdxPtr = slgSortIdx;
-}
-
-// Switch the sorted index off (one thread)
-__kernel void AdvancePaths_SORT_OFF(
-		KERNEL_ARGS
-		) {
-	if (blockIdx.x * blockDim.x + threadIdx.x == 0)
-		slgSortIdxPtr = 0;
 }
 #endif
 

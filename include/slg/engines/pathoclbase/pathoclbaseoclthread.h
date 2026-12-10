@@ -286,7 +286,6 @@ protected:
 	luxrays::HardwareDeviceKernel *sortKernel_HIST[6];
 	luxrays::HardwareDeviceKernel *sortKernel_SCATTER[6];
 	luxrays::HardwareDeviceKernel *sortKernel_SCAN;
-	luxrays::HardwareDeviceKernel *sortKernel_OFF;
 	u_int sortMask;
 	void EnqueueSortBefore(const u_int index);
 	void EnqueueSortAfter(const u_int index);

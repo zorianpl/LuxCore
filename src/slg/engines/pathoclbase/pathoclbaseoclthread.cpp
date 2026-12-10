@@ -132,7 +132,6 @@ PathOCLBaseOCLRenderThread::PathOCLBaseOCLRenderThread(const u_int index,
 		sortKernel_SCATTER[i] = nullptr;
 	}
 	sortKernel_SCAN = nullptr;
-	sortKernel_OFF = nullptr;
 	sortMask = 0;
 
 	initKernelArgsCount  = 0;
@@ -166,7 +165,6 @@ PathOCLBaseOCLRenderThread::~PathOCLBaseOCLRenderThread() {
 		delete sortKernel_SCATTER[i];
 	}
 	delete sortKernel_SCAN;
-	delete sortKernel_OFF;
 
 	delete[] gpuTaskStats;
 }

@@ -70,7 +70,7 @@ protected:
 
 class CUDADeviceKernel : public HardwareDeviceKernel {
 public:
-	CUDADeviceKernel() : cudaKernel(nullptr) { }
+	CUDADeviceKernel() : cudaKernel(nullptr), dynamicSharedMemBytes(0) { }
 	virtual ~CUDADeviceKernel() {
 		for (auto p : args)
 			delete [] (char *)p;
@@ -79,6 +79,10 @@ public:
 	bool IsNull() const { 
 		return (cudaKernel == nullptr);
 	}
+
+	// Performance test (LUXCORE_SORT): dynamic shared memory size used at launch.
+	// A value > 0 marks a sorted micro-kernel (read in get_global_id()).
+	void SetDynamicSharedMemBytes(const u_int bytes) { dynamicSharedMemBytes = bytes; }
 
 	friend class CUDADevice;
 
@@ -90,6 +94,7 @@ protected:
 	CUfunction Get() { return cudaKernel; }
 
 	CUfunction cudaKernel;
+	u_int dynamicSharedMemBytes;
 	std::vector<void *> args;
 };
 
