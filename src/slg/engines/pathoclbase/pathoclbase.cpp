@@ -94,8 +94,10 @@ PathOCLBaseRenderEngine::PathOCLBaseRenderEngine(RenderConfigRef rcfg,
 
 			// Test option: LUXCORE_SORT=<bit mask> compacts the paths before selected micro-kernels
 			// (bits listed in pathoclbase_kernels_micro.cl). Used only for performance measurements.
+			// The define only adds the sort kernels; the mask itself is read at run time, so one
+			// compiled program (one kernel cache entry) serves every mask.
 			if (const char *sortMode = std::getenv("LUXCORE_SORT")) {
-				compileOpts.push_back(std::string("-DSLG_SORT_MODE=") + sortMode);
+				compileOpts.push_back("-DSLG_SORT_MODE=1");
 				SLG_LOG("[" << devs[i]->GetName() << "] Path sort mode: " << sortMode);
 			}
 

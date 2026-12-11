@@ -74,7 +74,8 @@ __device__ unsigned int slgLaneIter;
 #define GPUTASK_TMP(task, name) (&(task)->name)
 #endif
 
-// Performance test (SLG_SORT_MODE = bit mask, set with -D at kernel compile time, CUDA only):
+// Performance test (SLG_SORT_MODE defined with -D at kernel compile time, CUDA only; the bit mask
+// LUXCORE_SORT is read at run time, so the same compiled kernels serve every mask):
 // before the selected micro-kernels the paths are compacted with a 2-key counting sort,
 // so the first warps get only paths in the kernel state (full warps, no idle threads).
 // The kernel reads the sorted index through get_global_id(0). Only for measurements.

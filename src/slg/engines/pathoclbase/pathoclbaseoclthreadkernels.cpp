@@ -352,20 +352,21 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 		} else {
 			static const char *sortNames[6] = { "GENERATE_NEXT_VERTEX_RAY", "RT_NEXT_VERTEX",
 				"DL_SAMPLE_BSDF", "RT_DL", "DL_ILLUMINATE", "HIT_OBJECT" };
+			// All sort kernels are always taken from the program, so the mask can change at run
+			// time (EnqueueSortBefore/After check the mask bit) without a new compilation
 			sortMask = (u_int)std::strtoul(std::getenv("LUXCORE_SORT"), nullptr, 10) & 63u;
 			for (u_int i = 0; i < 6; ++i) {
-				if (sortMask & (1u << i)) {
-					CompileKernel(intersectionDevice, program, &sortKernel_HIST[i], &workGroupSize,
-							std::string("AdvancePaths_SORT_HIST_") + sortNames[i]);
-					CompileKernel(intersectionDevice, program, &sortKernel_SCATTER[i], &workGroupSize,
-							std::string("AdvancePaths_SORT_SCATTER_") + sortNames[i]);
-				}
+				CompileKernel(intersectionDevice, program, &sortKernel_HIST[i], &workGroupSize,
+						std::string("AdvancePaths_SORT_HIST_") + sortNames[i]);
+				CompileKernel(intersectionDevice, program, &sortKernel_SCATTER[i], &workGroupSize,
+						std::string("AdvancePaths_SORT_SCATTER_") + sortNames[i]);
 			}
-			if (sortMask) {
-				CompileKernel(intersectionDevice, program, &sortKernel_SCAN, &workGroupSize, "AdvancePaths_SORT_SCAN");
-				CompileKernel(intersectionDevice, program, &sortKernel_OFF, &workGroupSize, "AdvancePaths_SORT_OFF");
+			CompileKernel(intersectionDevice, program, &sortKernel_SCAN, &workGroupSize, "AdvancePaths_SORT_SCAN");
+			CompileKernel(intersectionDevice, program, &sortKernel_OFF, &workGroupSize, "AdvancePaths_SORT_OFF");
+			if (sortMask)
 				SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort kernels enabled, mask " << sortMask);
-			}
+			else
+				SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort kernels compiled, mask 0 (no sorting)");
 		}
 	}
 
@@ -550,7 +551,7 @@ void PathOCLBaseOCLRenderThread::SetKernelArgs() {
 
 // Test option LUXCORE_SORT (CUDA only, performance measurements)
 void PathOCLBaseOCLRenderThread::EnqueueSortBefore(const u_int index) {
-	if (!sortKernel_HIST[index])
+	if (!(sortMask & (1u << index)) || !sortKernel_HIST[index])
 		return;
 	const u_int taskCount = renderEngine->taskCount;
 	intersectionDevice->EnqueueKernel(sortKernel_HIST[index],
@@ -562,7 +563,7 @@ void PathOCLBaseOCLRenderThread::EnqueueSortBefore(const u_int index) {
 }
 
 void PathOCLBaseOCLRenderThread::EnqueueSortAfter(const u_int index) {
-	if (!sortKernel_HIST[index])
+	if (!(sortMask & (1u << index)) || !sortKernel_HIST[index])
 		return;
 	intersectionDevice->EnqueueKernel(sortKernel_OFF,
 			HardwareDeviceRange(advancePathsWorkGroupSize), HardwareDeviceRange(advancePathsWorkGroupSize));
