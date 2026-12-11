@@ -288,6 +288,16 @@ protected:
 	luxrays::HardwareDeviceKernel *sortKernel_SCAN;
 	luxrays::HardwareDeviceKernel *sortKernel_OFF;
 	u_int sortMask;
+	// LUXCORE_SORT=auto: candidate masks are timed during the first passes, then the
+	// fastest one is kept (the image is correct with any mask)
+	bool sortAuto;
+	std::vector<u_int> sortAutoCandidates;
+	std::vector<double> sortAutoTime;
+	std::vector<u_int> sortAutoIters;
+	u_int sortAutoIndex, sortAutoRound, sortAutoRounds;
+	double sortAutoWarmup, sortAutoWarmupDone, sortAutoSlice, sortAutoSliceDone;
+	void SortAutoInit(const std::string &cfg);
+	void SortAutoUpdate(const double kernelTime, const u_int iterations);
 	void EnqueueSortBefore(const u_int index);
 	void EnqueueSortAfter(const u_int index);
 	size_t advancePathsWorkGroupSize;

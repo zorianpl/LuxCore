@@ -134,6 +134,14 @@ PathOCLBaseOCLRenderThread::PathOCLBaseOCLRenderThread(const u_int index,
 	sortKernel_SCAN = nullptr;
 	sortKernel_OFF = nullptr;
 	sortMask = 0;
+	sortAuto = false;
+	sortAutoIndex = 0;
+	sortAutoRound = 0;
+	sortAutoRounds = 2;
+	sortAutoWarmup = 1.0;
+	sortAutoWarmupDone = 0.0;
+	sortAutoSlice = 0.5;
+	sortAutoSliceDone = 0.0;
 
 	initKernelArgsCount  = 0;
 

@@ -194,6 +194,9 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 		const double timeKernelEnd = WallClockTime();
 		totalKernelTime += timeKernelEnd - timeKernelStart;
 
+		// LUXCORE_SORT=auto: time the candidate masks, then keep the fastest
+		SortAutoUpdate(timeKernelEnd - timeKernelStart, iterations);
+
 		/*if (threadIndex == 0)
 			SLG_LOG("[DEBUG] transfer time: " << (timeTransferEnd - timeTransferStart) * 1000.0 << "ms "
 					"kernel time: " << (timeKernelEnd - timeKernelStart) * 1000.0 << "ms "

@@ -20,6 +20,8 @@
 
 #include <mutex>
 #include <cstdlib>
+#include <sstream>
+#include <iomanip>
 #include <boost/lexical_cast.hpp>
 #include <boost/algorithm/string/replace.hpp>
 
@@ -354,7 +356,13 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 				"DL_SAMPLE_BSDF", "RT_DL", "DL_ILLUMINATE", "HIT_OBJECT" };
 			// All sort kernels are always taken from the program, so the mask can change at run
 			// time (EnqueueSortBefore/After check the mask bit) without a new compilation
-			sortMask = (u_int)std::strtoul(std::getenv("LUXCORE_SORT"), nullptr, 10) & 63u;
+			const std::string sortEnv = std::getenv("LUXCORE_SORT");
+			if (sortEnv == "auto")
+				SortAutoInit(std::getenv("LUXCORE_SORT_CANDIDATES") ? std::getenv("LUXCORE_SORT_CANDIDATES") : "0,53,63,52,49,37,21");
+			else {
+				sortAuto = false;
+				sortMask = (u_int)std::strtoul(sortEnv.c_str(), nullptr, 10) & 63u;
+			}
 			for (u_int i = 0; i < 6; ++i) {
 				CompileKernel(intersectionDevice, program, &sortKernel_HIST[i], &workGroupSize,
 						std::string("AdvancePaths_SORT_HIST_") + sortNames[i]);
@@ -363,7 +371,9 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 			}
 			CompileKernel(intersectionDevice, program, &sortKernel_SCAN, &workGroupSize, "AdvancePaths_SORT_SCAN");
 			CompileKernel(intersectionDevice, program, &sortKernel_OFF, &workGroupSize, "AdvancePaths_SORT_OFF");
-			if (sortMask) {
+			if (sortAuto) {
+				// SortAutoInit() already logged the candidates
+			} else if (sortMask) {
 				SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort kernels enabled, mask " << sortMask);
 			} else {
 				SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort kernels compiled, mask 0 (no sorting)");
@@ -548,6 +558,77 @@ void PathOCLBaseOCLRenderThread::SetKernelArgs() {
 	//--------------------------------------------------------------------------
 
 	SetInitKernelArgs(0);
+}
+
+// LUXCORE_SORT=auto: parse the candidate list ("0,53,63") and the optional timing settings
+void PathOCLBaseOCLRenderThread::SortAutoInit(const std::string &cfg) {
+	sortAutoCandidates.clear();
+	std::istringstream ss(cfg);
+	std::string item;
+	while (std::getline(ss, item, ','))
+		if (!item.empty())
+			sortAutoCandidates.push_back((u_int)std::strtoul(item.c_str(), nullptr, 10) & 63u);
+	if (sortAutoCandidates.empty())
+		sortAutoCandidates.push_back(0u);
+
+	if (const char *s = std::getenv("LUXCORE_SORT_AUTO_WARMUP")) sortAutoWarmup = std::atof(s);
+	if (const char *s = std::getenv("LUXCORE_SORT_AUTO_SLICE")) sortAutoSlice = std::atof(s);
+	if (const char *s = std::getenv("LUXCORE_SORT_AUTO_ROUNDS")) sortAutoRounds = Max<u_int>(1u, (u_int)std::atoi(s));
+
+	sortAutoTime.assign(sortAutoCandidates.size(), 0.0);
+	sortAutoIters.assign(sortAutoCandidates.size(), 0u);
+	sortAutoIndex = 0;
+	sortAutoRound = 0;
+	sortAutoWarmupDone = 0.0;
+	sortAutoSliceDone = 0.0;
+	sortAuto = (sortAutoCandidates.size() > 1);
+	sortMask = sortAutoCandidates[0];
+
+	SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: " << sortAutoCandidates.size() <<
+			" candidates (" << cfg << "), warmup " << sortAutoWarmup << " s, slice " << sortAutoSlice <<
+			" s, rounds " << sortAutoRounds);
+}
+
+// Called after each batch of iterations (kernel time measured with FinishQueue, so the whole
+// batch ran with one mask). Warmup first, then each candidate for one slice, round robin.
+void PathOCLBaseOCLRenderThread::SortAutoUpdate(const double kernelTime, const u_int iterations) {
+	if (!sortAuto)
+		return;
+
+	if (sortAutoWarmupDone < sortAutoWarmup) {
+		sortAutoWarmupDone += kernelTime;
+		return;
+	}
+
+	sortAutoTime[sortAutoIndex] += kernelTime;
+	sortAutoIters[sortAutoIndex] += iterations;
+	sortAutoSliceDone += kernelTime;
+	if (sortAutoSliceDone < sortAutoSlice)
+		return;
+	sortAutoSliceDone = 0.0;
+
+	if (++sortAutoIndex >= sortAutoCandidates.size()) {
+		sortAutoIndex = 0;
+		++sortAutoRound;
+	}
+	if (sortAutoRound < sortAutoRounds) {
+		sortMask = sortAutoCandidates[sortAutoIndex];
+		return;
+	}
+
+	// Done: keep the mask with the lowest time per iteration
+	u_int best = 0;
+	std::ostringstream res;
+	for (u_int i = 0; i < sortAutoCandidates.size(); ++i) {
+		const double t = sortAutoTime[i] * 1000.0 / Max<u_int>(sortAutoIters[i], 1u);
+		res << " " << sortAutoCandidates[i] << "=" << std::fixed << std::setprecision(2) << t << "ms";
+		if (t < sortAutoTime[best] * 1000.0 / Max<u_int>(sortAutoIters[best], 1u))
+			best = i;
+	}
+	sortMask = sortAutoCandidates[best];
+	sortAuto = false;
+	SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: ms/iteration" << res.str());
+	SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: chosen mask " << sortMask);
 }
 
 // Test option LUXCORE_SORT (CUDA only, performance measurements)
