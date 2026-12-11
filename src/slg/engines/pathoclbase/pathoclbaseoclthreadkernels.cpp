@@ -358,6 +358,7 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 			// All sort kernels are always taken from the program, so the mask can change at run
 			// time (EnqueueSortBefore/After check the mask bit) without a new compilation
 			const std::string sortEnv = std::getenv("LUXCORE_SORT");
+			sortTraceLimit = std::getenv("LUXCORE_SORT_TRACE") ? std::atof(std::getenv("LUXCORE_SORT_TRACE")) : 0.0;
 			if (sortEnv == "auto")
 				SortAutoInit(std::getenv("LUXCORE_SORT_CANDIDATES") ? std::getenv("LUXCORE_SORT_CANDIDATES") : "0,53,63,52,49,37,21");
 			else {
@@ -579,6 +580,7 @@ void PathOCLBaseOCLRenderThread::SortAutoInit(const std::string &cfg) {
 		sortAutoCandidates.push_back(0u);
 
 	if (const char *s = std::getenv("LUXCORE_SORT_AUTO_WARMUP")) sortAutoWarmup = std::atof(s);
+	if (const char *s = std::getenv("LUXCORE_SORT_AUTO_WARMUP_ITERS")) sortAutoWarmupIters = (u_int)std::atoi(s);
 	if (const char *s = std::getenv("LUXCORE_SORT_AUTO_SLICE")) sortAutoSlice = std::atof(s);
 	if (const char *s = std::getenv("LUXCORE_SORT_AUTO_ROUNDS")) sortAutoRounds = Max<u_int>(1u, (u_int)std::atoi(s));
 
@@ -589,30 +591,48 @@ void PathOCLBaseOCLRenderThread::SortAutoInit(const std::string &cfg) {
 	sortAutoIndex = 0;
 	sortAutoRound = 0;
 	sortAutoWarmupDone = 0.0;
+	sortAutoWarmupItersDone = 0;
 	sortAutoSliceDone = 0.0;
 	sortAuto = (sortAutoCandidates.size() > 1);
 	sortMask = sortAutoCandidates[0];
 
 	SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: " << sortAutoCandidates.size() <<
-			" candidates (" << cfg << "), warmup " << sortAutoWarmup << " s, slice " << sortAutoSlice <<
+			" candidates (" << cfg << "), warmup " << sortAutoWarmup << " s and " << sortAutoWarmupIters << " iterations, slice " << sortAutoSlice <<
 			" s, rounds " << sortAutoRounds);
+}
+
+// Candidate timed at the current position: odd rounds go in reverse order, so no mask always
+// sits at the same place in the sequence
+u_int PathOCLBaseOCLRenderThread::SortAutoCandidate() const {
+	return (sortAutoRound % 2 == 0) ? sortAutoIndex : (u_int)sortAutoCandidates.size() - 1 - sortAutoIndex;
 }
 
 // Called after each batch of iterations (kernel time measured with FinishQueue, so the whole
 // batch ran with one mask). Warmup first, then each candidate for one slice, round robin.
+// LUXCORE_SORT_TRACE also works with a fixed mask.
 void PathOCLBaseOCLRenderThread::SortAutoUpdate(const double kernelTime, const u_int iterations) {
+	if (sortTraceTime < sortTraceLimit) {
+		sortTraceTime += kernelTime;
+		sortTraceIters += iterations;
+		std::cerr << "[PathOCLBaseRenderThread::" << threadIndex << "] Path sort trace: iteration " << sortTraceIters <<
+				" t " << std::fixed << std::setprecision(3) << sortTraceTime << " s mask " << sortMask <<
+				" batch " << iterations << " ms/iteration " << kernelTime * 1000.0 / Max<u_int>(iterations, 1u) << std::endl;
+	}
+
 	if (!sortAuto)
 		return;
 
-	if (sortAutoWarmupDone < sortAutoWarmup) {
+	if ((sortAutoWarmupDone < sortAutoWarmup) || (sortAutoWarmupItersDone < sortAutoWarmupIters)) {
 		sortAutoWarmupDone += kernelTime;
+		sortAutoWarmupItersDone += iterations;
 		return;
 	}
 
-	sortAutoTime[sortAutoIndex] += kernelTime;
-	sortAutoIters[sortAutoIndex] += iterations;
-	sortAutoRoundTime[sortAutoIndex] += kernelTime;
-	sortAutoRoundIters[sortAutoIndex] += iterations;
+	const u_int c = SortAutoCandidate();
+	sortAutoTime[c] += kernelTime;
+	sortAutoIters[c] += iterations;
+	sortAutoRoundTime[c] += kernelTime;
+	sortAutoRoundIters[c] += iterations;
 	sortAutoSliceDone += kernelTime;
 	if (sortAutoSliceDone < sortAutoSlice)
 		return;
@@ -633,7 +653,7 @@ void PathOCLBaseOCLRenderThread::SortAutoUpdate(const double kernelTime, const u
 		++sortAutoRound;
 	}
 	if (sortAutoRound < sortAutoRounds) {
-		sortMask = sortAutoCandidates[sortAutoIndex];
+		sortMask = sortAutoCandidates[SortAutoCandidate()];
 		return;
 	}
 

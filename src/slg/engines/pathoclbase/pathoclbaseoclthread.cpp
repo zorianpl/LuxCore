@@ -140,6 +140,11 @@ PathOCLBaseOCLRenderThread::PathOCLBaseOCLRenderThread(const u_int index,
 	sortAutoRounds = 2;
 	sortAutoWarmup = 1.0;
 	sortAutoWarmupDone = 0.0;
+	sortAutoWarmupIters = 100;
+	sortAutoWarmupItersDone = 0;
+	sortTraceLimit = 0.0;
+	sortTraceTime = 0.0;
+	sortTraceIters = 0;
 	sortAutoSlice = 0.5;
 	sortAutoSliceDone = 0.0;
 

@@ -298,6 +298,13 @@ protected:
 	std::vector<u_int> sortAutoRoundIters;
 	u_int sortAutoIndex, sortAutoRound, sortAutoRounds;
 	double sortAutoWarmup, sortAutoWarmupDone, sortAutoSlice, sortAutoSliceDone;
+	// Warmup also counted in iterations: the first iterations run faster (all paths start in
+	// phase), so a mask timed there looks better than it is
+	u_int sortAutoWarmupIters, sortAutoWarmupItersDone;
+	u_int SortAutoCandidate() const;
+	// LUXCORE_SORT_TRACE=<s>: time of every batch during the first <s> seconds on stderr
+	double sortTraceLimit, sortTraceTime;
+	u_int sortTraceIters;
 	void SortAutoInit(const std::string &cfg);
 	void SortAutoUpdate(const double kernelTime, const u_int iterations);
 	void EnqueueSortBefore(const u_int index);
