@@ -564,11 +564,17 @@ void PathOCLBaseOCLRenderThread::SetKernelArgs() {
 // LUXCORE_SORT=auto: parse the candidate list ("0,53,63") and the optional timing settings
 void PathOCLBaseOCLRenderThread::SortAutoInit(const std::string &cfg) {
 	sortAutoCandidates.clear();
-	std::istringstream ss(cfg);
-	std::string item;
-	while (std::getline(ss, item, ','))
-		if (!item.empty())
-			sortAutoCandidates.push_back((u_int)std::strtoul(item.c_str(), nullptr, 10) & 63u);
+	if (cfg == "all") {
+		// Every combination of the 6 sort points (0 = no sorting)
+		for (u_int m = 0; m < 64; ++m)
+			sortAutoCandidates.push_back(m);
+	} else {
+		std::istringstream ss(cfg);
+		std::string item;
+		while (std::getline(ss, item, ','))
+			if (!item.empty())
+				sortAutoCandidates.push_back((u_int)std::strtoul(item.c_str(), nullptr, 10) & 63u);
+	}
 	if (sortAutoCandidates.empty())
 		sortAutoCandidates.push_back(0u);
 
@@ -578,6 +584,8 @@ void PathOCLBaseOCLRenderThread::SortAutoInit(const std::string &cfg) {
 
 	sortAutoTime.assign(sortAutoCandidates.size(), 0.0);
 	sortAutoIters.assign(sortAutoCandidates.size(), 0u);
+	sortAutoRoundTime.assign(sortAutoCandidates.size(), 0.0);
+	sortAutoRoundIters.assign(sortAutoCandidates.size(), 0u);
 	sortAutoIndex = 0;
 	sortAutoRound = 0;
 	sortAutoWarmupDone = 0.0;
@@ -603,12 +611,24 @@ void PathOCLBaseOCLRenderThread::SortAutoUpdate(const double kernelTime, const u
 
 	sortAutoTime[sortAutoIndex] += kernelTime;
 	sortAutoIters[sortAutoIndex] += iterations;
+	sortAutoRoundTime[sortAutoIndex] += kernelTime;
+	sortAutoRoundIters[sortAutoIndex] += iterations;
 	sortAutoSliceDone += kernelTime;
 	if (sortAutoSliceDone < sortAutoSlice)
 		return;
 	sortAutoSliceDone = 0.0;
 
 	if (++sortAutoIndex >= sortAutoCandidates.size()) {
+		// One line per round on stderr, to see how much the timing of one mask varies
+		std::ostringstream r;
+		for (u_int i = 0; i < sortAutoCandidates.size(); ++i)
+			r << " " << sortAutoCandidates[i] << "=" << std::fixed << std::setprecision(3) <<
+					sortAutoRoundTime[i] * 1000.0 / Max<u_int>(sortAutoRoundIters[i], 1u) << "ms/" << sortAutoRoundIters[i];
+		std::cerr << "[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: round " << sortAutoRound <<
+				" ms/iteration/iterations" << r.str() << std::endl;
+		sortAutoRoundTime.assign(sortAutoCandidates.size(), 0.0);
+		sortAutoRoundIters.assign(sortAutoCandidates.size(), 0u);
+
 		sortAutoIndex = 0;
 		++sortAutoRound;
 	}
@@ -622,7 +642,7 @@ void PathOCLBaseOCLRenderThread::SortAutoUpdate(const double kernelTime, const u
 	std::ostringstream res;
 	for (u_int i = 0; i < sortAutoCandidates.size(); ++i) {
 		const double t = sortAutoTime[i] * 1000.0 / Max<u_int>(sortAutoIters[i], 1u);
-		res << " " << sortAutoCandidates[i] << "=" << std::fixed << std::setprecision(2) << t << "ms";
+		res << " " << sortAutoCandidates[i] << "=" << std::fixed << std::setprecision(3) << t << "ms";
 		if (t < sortAutoTime[best] * 1000.0 / Max<u_int>(sortAutoIters[best], 1u))
 			best = i;
 	}

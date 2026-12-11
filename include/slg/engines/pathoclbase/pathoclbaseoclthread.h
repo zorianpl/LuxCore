@@ -294,6 +294,8 @@ protected:
 	std::vector<u_int> sortAutoCandidates;
 	std::vector<double> sortAutoTime;
 	std::vector<u_int> sortAutoIters;
+	std::vector<double> sortAutoRoundTime;
+	std::vector<u_int> sortAutoRoundIters;
 	u_int sortAutoIndex, sortAutoRound, sortAutoRounds;
 	double sortAutoWarmup, sortAutoWarmupDone, sortAutoSlice, sortAutoSliceDone;
 	void SortAutoInit(const std::string &cfg);

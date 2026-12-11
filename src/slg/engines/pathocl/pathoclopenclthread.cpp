@@ -19,6 +19,7 @@
 #if !defined(LUXRAYS_DISABLE_OPENCL)
 
 #include <mutex>
+#include <chrono>
 #include <boost/lexical_cast.hpp>
 
 #include "luxrays/core/geometry/transform.h"
@@ -174,6 +175,8 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 		//------------------------------------------------------------------
 
 		const double timeKernelStart = WallClockTime();
+		// LUXCORE_SORT=auto: WallClockTime() on Windows has ~15 ms resolution, too coarse to compare masks
+		const auto sortAutoClockStart = std::chrono::steady_clock::now();
 
 		// This is required for updating film denoiser parameter
 		if (threadFilms[0]->GetFilm().GetDenoiser().IsEnabled()) {
@@ -195,7 +198,7 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 		totalKernelTime += timeKernelEnd - timeKernelStart;
 
 		// LUXCORE_SORT=auto: time the candidate masks, then keep the fastest
-		SortAutoUpdate(timeKernelEnd - timeKernelStart, iterations);
+		SortAutoUpdate(std::chrono::duration<double>(std::chrono::steady_clock::now() - sortAutoClockStart).count(), iterations);
 
 		/*if (threadIndex == 0)
 			SLG_LOG("[DEBUG] transfer time: " << (timeTransferEnd - timeTransferStart) * 1000.0 << "ms "
