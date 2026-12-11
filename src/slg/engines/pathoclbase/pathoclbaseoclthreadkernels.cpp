@@ -363,10 +363,11 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 			}
 			CompileKernel(intersectionDevice, program, &sortKernel_SCAN, &workGroupSize, "AdvancePaths_SORT_SCAN");
 			CompileKernel(intersectionDevice, program, &sortKernel_OFF, &workGroupSize, "AdvancePaths_SORT_OFF");
-			if (sortMask)
+			if (sortMask) {
 				SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort kernels enabled, mask " << sortMask);
-			else
+			} else {
 				SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort kernels compiled, mask 0 (no sorting)");
+			}
 		}
 	}
 
