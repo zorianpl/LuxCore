@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <sstream>
 #include <iomanip>
+#include <iostream>
 #include <boost/lexical_cast.hpp>
 #include <boost/algorithm/string/replace.hpp>
 
@@ -629,6 +630,9 @@ void PathOCLBaseOCLRenderThread::SortAutoUpdate(const double kernelTime, const u
 	sortAuto = false;
 	SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: ms/iteration" << res.str());
 	SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: chosen mask " << sortMask);
+	// Log messages from the render thread do not always reach the host application: print them too
+	std::cerr << "[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: ms/iteration" << res.str() << std::endl;
+	std::cerr << "[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: chosen mask " << sortMask << std::endl;
 }
 
 // Test option LUXCORE_SORT (CUDA only, performance measurements)
