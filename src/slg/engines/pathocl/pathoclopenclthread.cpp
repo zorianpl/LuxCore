@@ -132,6 +132,7 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 	CyclesAdaptiveSampling *cyclesAdaptive = nullptr;
 	uint64_t cyclesTotalSamples = 0u;
 	double cyclesLastCheckTime = 0.0;
+	double cyclesCheckInterval = 0.5;
 	std::vector<float> cyclesAux;
 	std::vector<u_int> cyclesClassA;
 	if (engine->IsCyclesAdaptiveGPUEnabled()) {
@@ -234,15 +235,24 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 
 			const double now = WallClockTime();
 			if (cyclesAdaptive->IsExternalCheckDue(cyclesTotalSamples) &&
-					(now - cyclesLastCheckTime >= 0.5)) {
+					(now - cyclesLastCheckTime >= cyclesCheckInterval)) {
 				const double timeCheckStart = now;
 
 				threadFilms[0]->RecvFilm(intersectionDevice);
+				intersectionDevice->EnqueueReadBuffer(taskStatsBuff, CL_FALSE,
+						sizeof(slg::ocl::pathoclbase::GPUTaskStats) * taskCount, gpuTaskStats);
 				intersectionDevice->EnqueueReadBuffer(adaptiveAuxBuff, CL_FALSE,
 						sizeof(float) * cyclesAux.size(), cyclesAux.data());
 				intersectionDevice->EnqueueReadBuffer(adaptiveClassACountBuff, CL_FALSE,
 						sizeof(u_int) * cyclesClassA.size(), cyclesClassA.data());
 				intersectionDevice->FinishQueue();
+
+				// Keep the engine sample statistics up to date (the periodic film transfer
+				// above may be skipped for a long time)
+				double totalCount = 0.0;
+				for (size_t i = 0; i < taskCount; ++i)
+					totalCount += gpuTaskStats[i].sampleCount;
+				threadFilms[0]->GetFilm().SetSampleCount(totalCount, totalCount, 0.0);
 
 				Film &threadFilm = threadFilms[0]->GetFilm();
 				std::vector<const float *> groups;
@@ -265,7 +275,11 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 				intersectionDevice->EnqueueWriteBuffer(adaptiveStateBuff, CL_TRUE, sizeof(u_int) * 4u, newState);
 
 				cyclesLastCheckTime = WallClockTime();
-				totalTransferTime += cyclesLastCheckTime - timeCheckStart;
+				// Keep the check cost at about 5% of the rendering time
+				const double checkTime = cyclesLastCheckTime - timeCheckStart;
+				cyclesCheckInterval = Max(0.5, 20.0 * checkTime);
+				std::cerr << "[CyclesAdaptive] GPU check time: " << int(checkTime * 1000.0) << "ms, next check in >= " <<
+						int(cyclesCheckInterval * 1000.0) << "ms, active=" << activeCount << std::endl;
 			}
 		}
 
