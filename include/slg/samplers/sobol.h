@@ -146,6 +146,7 @@ public:
 
 private:
 	void InitNewSample();
+	void InitNewSampleCycles();
 	float GetSobolSample(const u_int index);
 
 	static luxrays::PropertiesUPtr GetDefaultProps();
@@ -160,6 +161,14 @@ private:
 	luxrays::TauswortheRandomGenerator rngGenerator;
 
 	float sample0, sample1;
+
+	// Cycles-style adaptive sampling state (CPU PATHCPU only; nullptr in legacy mode)
+	CyclesAdaptiveSampling *cyclesAdaptive;
+	std::shared_ptr<const CyclesAdaptiveSampling::ActivePixelList> cyclesActiveList;
+	u_int cyclesActiveGen;
+	u_int curSubRegionPixelIdx;
+	u_int curPixelPass;
+	bool hasValidCyclesSample;
 };
 
 }

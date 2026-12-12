@@ -29,6 +29,7 @@
 #include <vector>
 #include <unordered_set>
 #include <thread>
+#include <mutex>
 
 #include <bcd/core/SamplesAccumulator.h>
 
@@ -43,6 +44,7 @@
 #include "slg/film/filmoutputs.h"
 #include "slg/film/convtest/filmconvtest.h"
 #include "slg/film/noiseestimation/filmnoiseestimation.h"
+#include "slg/film/noiseestimation/cyclesadaptive.h"
 #include "slg/film/denoiser/filmdenoiser.h"
 #include "slg/utils/varianceclamping.h"
 
@@ -314,6 +316,11 @@ public:
 	void SetConvergence(const float conv) { statsConvergence = conv; }
 	float GetConvergence() { return statsConvergence; }
 
+	// Cycles-style per-pixel adaptive sampling (active only when LUXCORE_ADAPTIVE_MODE=cycles)
+	CyclesAdaptiveSampling *GetOrCreateCyclesAdaptive(const u_int tileSize);
+	CyclesAdaptiveSampling *GetCyclesAdaptive() { return cyclesAdaptive.get(); }
+	const CyclesAdaptiveSampling *GetCyclesAdaptive() const { return cyclesAdaptive.get(); }
+
 	//--------------------------------------------------------------------------
 	// Used by BCD denoiser plugin
 	//--------------------------------------------------------------------------
@@ -562,6 +569,8 @@ private:
 
 	// Adaptive sampling
 	FilmNoiseEstimation *noiseEstimation;
+	std::unique_ptr<CyclesAdaptiveSampling> cyclesAdaptive;
+	mutable std::mutex cyclesAdaptiveMutex;
 
 	u_int noiseEstimationWarmUp, noiseEstimationTestStep;
 	u_int noiseEstimationFilterScale;

@@ -1,0 +1,584 @@
+/***************************************************************************
+ * Copyright 1998-2026 by authors (see AUTHORS.txt)                        *
+ *                                                                         *
+ *   This file is part of LuxCoreRender.                                   *
+ *                                                                         *
+ * Licensed under the Apache License, Version 2.0 (the "License");         *
+ * you may not use this file except in compliance with the License.        *
+ * You may obtain a copy of the License at                                 *
+ *                                                                         *
+ *     http://www.apache.org/licenses/LICENSE-2.0                          *
+ *                                                                         *
+ * Unless required by applicable law or agreed to in writing, software     *
+ * distributed under the License is distributed on an "AS IS" BASIS,       *
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.*
+ * See the License for the specific language governing permissions and     *
+ * limitations under the License.                                          *
+ ***************************************************************************/
+
+/*
+ * Per-pixel adaptive sampling estimator modeled after Blender Cycles
+ * (Apache-2.0 License):
+ *   - intern/cycles/kernel/sample/pattern.h (sample_is_class_A)
+ *   - intern/cycles/kernel/film/adaptive_sampling.h (convergence check & X/Y filter)
+ *   - intern/cycles/scene/integrator.cpp (threshold * 5.0f, auto min_samples)
+ */
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <utility>
+
+#include "luxrays/utils/atomic.h"
+#include "luxrays/utils/strutils.h"
+#include "luxrays/utils/utils.h"
+#include "slg/film/film.h"
+#include "slg/film/imagepipeline/imagepipeline.h"
+#include "slg/film/imagepipeline/plugins/tonemaps/autolinear.h"
+#include "slg/film/imagepipeline/plugins/tonemaps/linear.h"
+#include "slg/film/imagepipeline/plugins/tonemaps/luxlinear.h"
+#include "slg/film/noiseestimation/cyclesadaptive.h"
+#include "slg/utils/mortoncurve.h"
+
+using namespace std;
+using namespace luxrays;
+using namespace slg;
+
+//------------------------------------------------------------------------------
+// Helper functions for environment configuration
+//------------------------------------------------------------------------------
+
+namespace {
+
+string ToLowerTrim(const char *raw) {
+	if (!raw)
+		return "";
+	string s(raw);
+	size_t first = 0;
+	while (first < s.size() && std::isspace(static_cast<unsigned char>(s[first])))
+		++first;
+	size_t last = s.size();
+	while (last > first && std::isspace(static_cast<unsigned char>(s[last - 1])))
+		--last;
+	s = s.substr(first, last - first);
+	for (char &ch : s)
+		ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+	return s;
+}
+
+u_int CalcAutoMinSamples(const float threshold) {
+	// Based on Blender Cycles adaptive_sampling_min_samples():
+	//   threshold = 0.1   -> 32
+	//   threshold = 0.01  -> 64
+	//   threshold = 0.001 -> 128
+	const float clamped = Clamp(threshold, 1e-6f, 1.f);
+	const float est = std::ceil(16.f / std::pow(clamped, 0.3f));
+	return Max(4u, static_cast<u_int>(est));
+}
+
+} // namespace
+
+//------------------------------------------------------------------------------
+// CyclesAdaptiveSampling
+//------------------------------------------------------------------------------
+
+bool CyclesAdaptiveSampling::IsCyclesModeEnabled() {
+	const char *env = std::getenv("LUXCORE_ADAPTIVE_MODE");
+	if (!env)
+		return false;
+	return ToLowerTrim(env) == "cycles";
+}
+
+CyclesAdaptiveSampling::Config CyclesAdaptiveSampling::ConfigFromEnv() {
+	Config cfg;
+	cfg.threshold = 0.01f;
+	cfg.minSamples = 0u;
+	cfg.adaptiveStep = 16u;
+	cfg.filterEnable = true;
+	cfg.progressive = false;
+	cfg.exposureOverride = 0.f;
+
+	if (const char *s = std::getenv("LUXCORE_ADAPTIVE_THRESHOLD")) {
+		const float val = static_cast<float>(std::atof(s));
+		if (std::isfinite(val) && val > 0.f)
+			cfg.threshold = val;
+	}
+
+	if (const char *s = std::getenv("LUXCORE_ADAPTIVE_MIN_SAMPLES")) {
+		const int val = std::atoi(s);
+		if (val >= 0)
+			cfg.minSamples = static_cast<u_int>(val);
+	}
+
+	if (const char *s = std::getenv("LUXCORE_ADAPTIVE_STEP")) {
+		const int val = std::atoi(s);
+		if (val >= 2)
+			cfg.adaptiveStep = static_cast<u_int>(val);
+	}
+
+	if (const char *s = std::getenv("LUXCORE_ADAPTIVE_FILTER")) {
+		cfg.filterEnable = (std::atoi(s) != 0);
+	}
+
+	if (const char *s = std::getenv("LUXCORE_ADAPTIVE_PROGRESSIVE")) {
+		cfg.progressive = (std::atoi(s) != 0);
+	}
+
+	if (const char *s = std::getenv("LUXCORE_ADAPTIVE_EXPOSURE")) {
+		const string low = ToLowerTrim(s);
+		if (!low.empty() && low != "auto") {
+			const float val = static_cast<float>(std::atof(s));
+			if (std::isfinite(val) && val > 0.f)
+				cfg.exposureOverride = val;
+		}
+	}
+
+	return cfg;
+}
+
+CyclesAdaptiveSampling::CyclesAdaptiveSampling(const Film &film, const u_int tileSize, const Config &cfg) :
+	config(cfg),
+	subRegionWidth(0u),
+	subRegionHeight(0u),
+	subRegionPixelCount(0u),
+	resolvedMinSamples(4u),
+	tileSizeUsed(Max(1u, tileSize)),
+	currentGeneration(0u),
+	totalSamplesAccum(0u),
+	nextCheckSamples(0u),
+	fullyConverged(false),
+	exposureCalibrated(false),
+	exposureScale(1.f),
+	currentThreshold(cfg.threshold),
+	checkCount(0u)
+{
+	checkInProgress.clear();
+	subRegion[0] = subRegion[1] = subRegion[2] = subRegion[3] = 0u;
+	Reset(film, tileSize);
+}
+
+CyclesAdaptiveSampling::~CyclesAdaptiveSampling() {
+}
+
+void CyclesAdaptiveSampling::InitMortonOrder(const u_int tileSize) {
+	const u_int ts = Max(1u, tileSize);
+	const u_int tileWidthCount = (subRegionWidth + ts - 1u) / ts;
+	const u_int tileHeightCount = (subRegionHeight + ts - 1u) / ts;
+	const u_int tilePixelCount = ts * ts;
+
+	mortonOrder.clear();
+	mortonOrder.reserve(subRegionPixelCount);
+
+	for (u_int ty = 0; ty < tileHeightCount; ++ty) {
+		for (u_int tx = 0; tx < tileWidthCount; ++tx) {
+			for (u_int m = 0; m < tilePixelCount; ++m) {
+				const u_int sx = tx * ts + DecodeMorton2X(m);
+				const u_int sy = ty * ts + DecodeMorton2Y(m);
+				if ((sx < subRegionWidth) && (sy < subRegionHeight))
+					mortonOrder.push_back(sx + sy * subRegionWidth);
+			}
+		}
+	}
+}
+
+void CyclesAdaptiveSampling::Reset(const Film &film, const u_int tileSize) {
+	const u_int *sr = film.GetSubRegion();
+	subRegion[0] = sr[0];
+	subRegion[1] = sr[1];
+	subRegion[2] = sr[2];
+	subRegion[3] = sr[3];
+
+	subRegionWidth = subRegion[1] - subRegion[0] + 1u;
+	subRegionHeight = subRegion[3] - subRegion[2] + 1u;
+	subRegionPixelCount = subRegionWidth * subRegionHeight;
+
+	tileSizeUsed = Max(1u, tileSize);
+	resolvedMinSamples = (config.minSamples > 0u) ? config.minSamples : CalcAutoMinSamples(config.threshold);
+	currentThreshold = config.threshold;
+	checkCount = 0u;
+
+	fullBuf.assign(static_cast<size_t>(subRegionPixelCount) * 4u, 0.f);
+	auxBuf.assign(static_cast<size_t>(subRegionPixelCount) * 4u, 0.f);
+	classACount.assign(static_cast<size_t>(subRegionPixelCount), 0u);
+
+	InitMortonOrder(tileSizeUsed);
+
+	if (config.exposureOverride > 0.f) {
+		exposureScale = Clamp(config.exposureOverride, 1e-6f, 1e6f);
+		exposureCalibrated = true;
+	} else {
+		exposureScale = 1.f;
+		exposureCalibrated = false;
+	}
+
+	fullyConverged.store(false, std::memory_order_release);
+	totalSamplesAccum.store(0u, std::memory_order_relaxed);
+	nextCheckSamples.store(
+			static_cast<uint64_t>(subRegionPixelCount) * static_cast<uint64_t>(resolvedMinSamples),
+			std::memory_order_relaxed);
+
+	const u_int nextGen = currentGeneration.load(std::memory_order_relaxed) + 1u;
+	std::vector<u_int> initialActive = mortonOrder;
+	{
+		std::lock_guard<std::mutex> lock(activeListMutex);
+		activeList = std::make_shared<const ActivePixelList>(nextGen, std::move(initialActive));
+		currentGeneration.store(nextGen, std::memory_order_release);
+	}
+
+	if (film.HasChannel(Film::NOISE) && film.channel_NOISE)
+		film.channel_NOISE->Clear(std::numeric_limits<float>::infinity());
+
+	const string msg = "[CyclesAdaptive] Enabled on CPU (subRegion=" +
+			ToString(subRegionWidth) + "x" + ToString(subRegionHeight) +
+			", threshold=" + ToString(config.threshold) +
+			", effThreshold=" + ToString(config.threshold * 5.f) +
+			", minSamples=" + ToString(resolvedMinSamples) +
+			", step=" + ToString(config.adaptiveStep) +
+			", filter=" + ToString(config.filterEnable ? 1 : 0) +
+			", progressive=" + ToString(config.progressive ? 1 : 0) +
+			", exposure=" + (exposureCalibrated ? ToString(exposureScale) : string("auto")) + ")";
+	SLG_LOG(msg);
+	std::cerr << msg << std::endl;
+}
+
+std::shared_ptr<const CyclesAdaptiveSampling::ActivePixelList> CyclesAdaptiveSampling::GetActivePixels() const {
+	std::lock_guard<std::mutex> lock(activeListMutex);
+	return activeList;
+}
+
+void CyclesAdaptiveSampling::AddSample(const u_int subRegionPixelIdx, const u_int sampleIndex,
+		const Spectrum &radiance, Film &film) {
+	if (subRegionPixelIdx >= subRegionPixelCount)
+		return;
+
+	float r = radiance.c[0];
+	float g = radiance.c[1];
+	float b = radiance.c[2];
+	if (!std::isfinite(r) || r < 0.f) r = 0.f;
+	if (!std::isfinite(g) || g < 0.f) g = 0.f;
+	if (!std::isfinite(b) || b < 0.f) b = 0.f;
+
+	const size_t base = static_cast<size_t>(subRegionPixelIdx) * 4u;
+
+	// Update RGB sums before their counters so a concurrent convergence check never sees
+	// an incremented sample count ahead of its RGB contribution.
+	AtomicAdd(&fullBuf[base + 0u], r);
+	AtomicAdd(&fullBuf[base + 1u], g);
+	AtomicAdd(&fullBuf[base + 2u], b);
+
+	if (SampleIsClassA(sampleIndex)) {
+		AtomicAdd(&auxBuf[base + 0u], r);
+		AtomicAdd(&auxBuf[base + 1u], g);
+		AtomicAdd(&auxBuf[base + 2u], b);
+		AtomicInc(&classACount[subRegionPixelIdx]);
+	}
+
+	AtomicAdd(&fullBuf[base + 3u], 1.f);
+
+	const uint64_t total = totalSamplesAccum.fetch_add(1u, std::memory_order_relaxed) + 1u;
+	if (total >= nextCheckSamples.load(std::memory_order_relaxed)) {
+		if (!checkInProgress.test_and_set(std::memory_order_acquire)) {
+			// Double-check after acquiring the guard so back-to-back checks are avoided
+			if (totalSamplesAccum.load(std::memory_order_relaxed) >=
+					nextCheckSamples.load(std::memory_order_relaxed)) {
+				RunConvergenceUpdate(film);
+			}
+			checkInProgress.clear(std::memory_order_release);
+		}
+	}
+}
+
+void CyclesAdaptiveSampling::CalibrateExposure(const Film &film) {
+	if (exposureCalibrated)
+		return;
+
+	bool hasAutoLinear = false;
+	bool hasExplicitLinear = false;
+	float explicitScale = 1.f;
+
+	if (film.GetImagePipelineCount() > 0u) {
+		const ImagePipeline *ip = film.GetImagePipeline(0u);
+		if (ip) {
+			const float gamma = ImagePipelinePlugin::GetGammaCorrectionValue(film, 0u);
+			for (const ImagePipelinePlugin *plugin : ip->GetPlugins()) {
+				if (dynamic_cast<const AutoLinearToneMap *>(plugin)) {
+					hasAutoLinear = true;
+				} else if (const LinearToneMap *lin = dynamic_cast<const LinearToneMap *>(plugin)) {
+					if (std::isfinite(lin->scale) && lin->scale > 0.f) {
+						explicitScale *= lin->scale;
+						hasExplicitLinear = true;
+					}
+				} else if (const LuxLinearToneMap *lux = dynamic_cast<const LuxLinearToneMap *>(plugin)) {
+					if (lux->fstop > 0.f) {
+						const float s = lux->exposure / (lux->fstop * lux->fstop) *
+								lux->sensitivity * 0.65f / 10.f * std::pow(118.f / 255.f, gamma);
+						if (std::isfinite(s) && s > 0.f) {
+							explicitScale *= s;
+							hasExplicitLinear = true;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	float scale = 1.f;
+	string source;
+	if (!hasAutoLinear && hasExplicitLinear) {
+		scale = explicitScale;
+		source = "tonemap";
+	} else {
+		// Compute average luminance from unfiltered fullBuf (mirrors AutoLinearToneMap)
+		double totalY = 0.0;
+		u_int validCount = 0u;
+		for (u_int i = 0; i < subRegionPixelCount; ++i) {
+			const size_t base = static_cast<size_t>(i) * 4u;
+			const float n = fullBuf[base + 3u];
+			if (n > 0.f) {
+				const float invN = 1.f / n;
+				const Spectrum avg(fullBuf[base + 0u] * invN, fullBuf[base + 1u] * invN, fullBuf[base + 2u] * invN);
+				const float y = avg.Y();
+				if (std::isfinite(y) && y > 0.f) {
+					totalY += static_cast<double>(y);
+					++validCount;
+				}
+			}
+		}
+
+		const float avgY = (validCount > 0u) ? static_cast<float>(totalY / validCount) : 0.f;
+		if (avgY > 0.f) {
+			if (film.GetImagePipelineCount() > 0u)
+				scale = AutoLinearToneMap::CalcLinearToneMapScale(film, 0u, avgY);
+			else
+				scale = (1.25f / avgY) * std::pow(118.f / 255.f, 2.2f);
+			if (hasExplicitLinear)
+				scale *= explicitScale;
+			source = hasAutoLinear ? "autolinear+linear" : "auto-from-fullbuf";
+		} else {
+			scale = hasExplicitLinear ? explicitScale : 1.f;
+			source = "fallback";
+		}
+	}
+
+	exposureScale = Clamp(scale, 1e-6f, 1e6f);
+	exposureCalibrated = true;
+
+	const string msg = "[CyclesAdaptive] Calibrated exposureScale=" +
+			ToString(exposureScale) + " (source=" + source + ")";
+	SLG_LOG(msg);
+	std::cerr << msg << std::endl;
+}
+
+u_int CyclesAdaptiveSampling::RunConvergencePass(Film &film, const float effectiveThreshold,
+		const bool resetConverged) {
+	const bool writeNoise = (film.HasChannel(Film::NOISE) && film.channel_NOISE);
+	const float invEffThreshold = (effectiveThreshold > 0.f) ? (1.f / effectiveThreshold) : 0.f;
+
+	u_int activeCount = 0u;
+
+	for (u_int sy = 0; sy < subRegionHeight; ++sy) {
+		const u_int py = subRegion[2] + sy;
+		for (u_int sx = 0; sx < subRegionWidth; ++sx) {
+			const u_int idx = sx + sy * subRegionWidth;
+			const size_t base = static_cast<size_t>(idx) * 4u;
+
+			const bool wasConverged = (auxBuf[base + 3u] != 0.f);
+			if (!resetConverged && wasConverged) {
+				if (writeNoise) {
+					const float zero = 0.f;
+					film.channel_NOISE->SetPixel(subRegion[0] + sx, py, &zero);
+				}
+				continue;
+			}
+
+			const float n = fullBuf[base + 3u];
+			const u_int nA = classACount[idx];
+			if ((n < static_cast<float>(resolvedMinSamples)) || (nA == 0u) || (static_cast<float>(nA) >= n)) {
+				auxBuf[base + 3u] = 0.f;
+				++activeCount;
+				if (writeNoise) {
+					const float infVal = std::numeric_limits<float>::infinity();
+					film.channel_NOISE->SetPixel(subRegion[0] + sx, py, &infVal);
+				}
+				continue;
+			}
+
+			// Based on Blender Cycles (Apache-2.0), intern/cycles/kernel/film/adaptive_sampling.h.
+			// Using exact per-pixel nA matches Cycles' |I - A| / N identically when nA == N / 2,
+			// while remaining unbiased when asynchronous CPU threads finish at N % 4 != 0.
+			const float invN = 1.f / n;
+			const float invNA = 1.f / static_cast<float>(nA);
+			const float meanR = fullBuf[base + 0u] * invN;
+			const float meanG = fullBuf[base + 1u] * invN;
+			const float meanB = fullBuf[base + 2u] * invN;
+			const float auxMeanR = auxBuf[base + 0u] * invNA;
+			const float auxMeanG = auxBuf[base + 1u] * invNA;
+			const float auxMeanB = auxBuf[base + 2u] * invNA;
+
+			const float errorDiff = (std::fabs(meanR - auxMeanR) +
+					std::fabs(meanG - auxMeanG) +
+					std::fabs(meanB - auxMeanB)) * exposureScale;
+			const float intensity = (meanR + meanG + meanB) * exposureScale;
+			const float errorNorm = (intensity < 1.f) ? std::sqrt(Max(0.f, intensity)) : intensity;
+			const float error = errorDiff / (0.0001f + errorNorm);
+
+			const bool converged = std::isfinite(error) && (error < effectiveThreshold);
+			auxBuf[base + 3u] = converged ? 1.f : 0.f;
+			if (!converged)
+				++activeCount;
+
+			if (writeNoise) {
+				const float diagVal = converged ? 0.f : (error * invEffThreshold);
+				film.channel_NOISE->SetPixel(subRegion[0] + sx, py, &diagVal);
+			}
+		}
+	}
+
+	return activeCount;
+}
+
+void CyclesAdaptiveSampling::FilterX() {
+	// Based on Blender Cycles (Apache-2.0), film_adaptive_sampling_filter_x:
+	// In-place horizontal 1-pixel dilation of active pixels (converged == 0.f).
+	for (u_int sy = 0; sy < subRegionHeight; ++sy) {
+		bool prevConverged = true;
+		const size_t rowStart = static_cast<size_t>(sy) * subRegionWidth;
+		for (u_int sx = 0; sx < subRegionWidth; ++sx) {
+			const size_t idx = rowStart + sx;
+			const bool curConverged = (auxBuf[idx * 4u + 3u] != 0.f);
+			if (!curConverged) {
+				if (prevConverged && sx > 0u)
+					auxBuf[(idx - 1u) * 4u + 3u] = 0.f;
+			} else {
+				if (!prevConverged)
+					auxBuf[idx * 4u + 3u] = 0.f;
+			}
+			prevConverged = curConverged;
+		}
+	}
+}
+
+void CyclesAdaptiveSampling::FilterY() {
+	// Based on Blender Cycles (Apache-2.0), film_adaptive_sampling_filter_y:
+	// In-place vertical 1-pixel dilation of active pixels (completes 3x3 dilation after FilterX).
+	for (u_int sx = 0; sx < subRegionWidth; ++sx) {
+		bool prevConverged = true;
+		for (u_int sy = 0; sy < subRegionHeight; ++sy) {
+			const size_t idx = static_cast<size_t>(sy) * subRegionWidth + sx;
+			const bool curConverged = (auxBuf[idx * 4u + 3u] != 0.f);
+			if (!curConverged) {
+				if (prevConverged && sy > 0u)
+					auxBuf[(idx - subRegionWidth) * 4u + 3u] = 0.f;
+			} else {
+				if (!prevConverged)
+					auxBuf[idx * 4u + 3u] = 0.f;
+			}
+			prevConverged = curConverged;
+		}
+	}
+}
+
+void CyclesAdaptiveSampling::RunConvergenceUpdate(Film &film) {
+	if (!exposureCalibrated)
+		CalibrateExposure(film);
+
+	++checkCount;
+
+	// Cycles multiplies user threshold by 5.0 internally (intern/cycles/scene/integrator.cpp:519)
+	u_int activeCount = RunConvergencePass(film, currentThreshold * 5.f, false);
+
+	// Progressive mode (for equal-time benchmarks): halve threshold and re-evaluate all pixels
+	// whenever active pixel count drops to zero (or below 0.5% of the frame).
+	if (config.progressive) {
+		const u_int minProgActive = Max(1u, Min(16384u, subRegionPixelCount / 200u));
+		int halvings = 0;
+		while ((activeCount < minProgActive) && (currentThreshold > 1e-5f) && (halvings < 8)) {
+			currentThreshold *= 0.5f;
+			activeCount = RunConvergencePass(film, currentThreshold * 5.f, true);
+			++halvings;
+		}
+		if (activeCount == 0u) {
+			// Guard against degenerate zero-variance scenes (e.g. solid black): keep all pixels active
+			for (u_int i = 0; i < subRegionPixelCount; ++i)
+				auxBuf[static_cast<size_t>(i) * 4u + 3u] = 0.f;
+			activeCount = subRegionPixelCount;
+		}
+	}
+
+	if (config.filterEnable && (activeCount > 0u) && (activeCount < subRegionPixelCount)) {
+		FilterX();
+		FilterY();
+	}
+
+	// Compact active pixels in fixed Morton traversal order
+	std::vector<u_int> newActive;
+	newActive.reserve(activeCount);
+	for (const u_int idx : mortonOrder) {
+		if (auxBuf[static_cast<size_t>(idx) * 4u + 3u] == 0.f)
+			newActive.push_back(idx);
+	}
+	const u_int finalActiveCount = static_cast<u_int>(newActive.size());
+
+	// Update diagnostic NOISE channel for pixels re-activated by the 3x3 neighbor filter
+	if (config.filterEnable && film.HasChannel(Film::NOISE) && film.channel_NOISE) {
+		for (const u_int idx : newActive) {
+			const u_int sx = idx % subRegionWidth;
+			const u_int sy = idx / subRegionWidth;
+			const float curNoise = *(film.channel_NOISE->GetPixel(subRegion[0] + sx, subRegion[2] + sy));
+			if (curNoise == 0.f) {
+				const float reactivated = 1.f;
+				film.channel_NOISE->SetPixel(subRegion[0] + sx, subRegion[2] + sy, &reactivated);
+			}
+		}
+	}
+
+	const u_int nextGen = currentGeneration.load(std::memory_order_relaxed) + 1u;
+	{
+		std::lock_guard<std::mutex> lock(activeListMutex);
+		activeList = std::make_shared<const ActivePixelList>(nextGen, std::move(newActive));
+		currentGeneration.store(nextGen, std::memory_order_release);
+	}
+
+	const uint64_t nowTotal = totalSamplesAccum.load(std::memory_order_relaxed);
+	const double avgSpp = (subRegionPixelCount > 0u) ?
+			(static_cast<double>(nowTotal) / static_cast<double>(subRegionPixelCount)) : 0.0;
+	const double activePct = (subRegionPixelCount > 0u) ?
+			(100.0 * static_cast<double>(finalActiveCount) / static_cast<double>(subRegionPixelCount)) : 0.0;
+
+	if ((finalActiveCount == 0u) && !config.progressive) {
+		fullyConverged.store(true, std::memory_order_release);
+		nextCheckSamples.store(std::numeric_limits<uint64_t>::max(), std::memory_order_relaxed);
+		film.SetConvergence(1.f);
+
+		const string msg = "[CyclesAdaptive] Check #" + ToString(checkCount) +
+				": active=0/" + ToString(subRegionPixelCount) +
+				" (0%), avgSpp=" + ToString(avgSpp) +
+				", threshold=" + ToString(currentThreshold) +
+				" -> 100% converged, rendering done.";
+		SLG_LOG(msg);
+		std::cerr << msg << std::endl;
+	} else {
+		const uint64_t stepSamples = static_cast<uint64_t>(Max(1u, finalActiveCount)) *
+				static_cast<uint64_t>(config.adaptiveStep);
+		nextCheckSamples.store(nowTotal + stepSamples, std::memory_order_relaxed);
+
+		if (!config.progressive && (subRegionPixelCount > 0u)) {
+			const float conv = Clamp(
+					1.f - static_cast<float>(finalActiveCount) / static_cast<float>(subRegionPixelCount),
+					0.f, 0.9999f);
+			film.SetConvergence(conv);
+		}
+
+		const string msg = "[CyclesAdaptive] Check #" + ToString(checkCount) +
+				": active=" + ToString(finalActiveCount) + "/" + ToString(subRegionPixelCount) +
+				" (" + ToString(activePct) + "%), avgSpp=" + ToString(avgSpp) +
+				", threshold=" + ToString(currentThreshold);
+		SLG_LOG(msg);
+		std::cerr << msg << std::endl;
+	}
+}
+// vim: autoindent noexpandtab tabstop=4 shiftwidth=4

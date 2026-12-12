@@ -22,6 +22,7 @@
 #include "luxrays/core/color/color.h"
 #include "luxrays/usings.h"
 #include "slg/usings.h"
+#include "slg/film/imagepipeline/imagepipeline.h"
 #include "slg/samplers/sampler.h"
 #include "slg/samplers/sobol.h"
 #include "slg/utils/mortoncurve.h"
@@ -119,7 +120,12 @@ SobolSampler::SobolSampler(
 	tileSize(tileSz),
 	superSampling(superSmpl),
 	overlapping(overlap),
-	bucketIndex(std::make_shared<u_int>(0))
+	bucketIndex(std::make_shared<u_int>(0)),
+	cyclesAdaptive(nullptr),
+	cyclesActiveGen(0u),
+	curSubRegionPixelIdx(0u),
+	curPixelPass(SOBOL_STARTOFFSET),
+	hasValidCyclesSample(false)
 {}
 SobolSampler::SobolSampler(
 	const RandomGeneratorUPtr & rnd,
@@ -143,13 +149,101 @@ SobolSampler::SobolSampler(
 	tileSize(tileSz),
 	superSampling(superSmpl),
 	overlapping(overlap),
-	bucketIndex(std::make_shared<u_int>(0))
+	bucketIndex(std::make_shared<u_int>(0)),
+	cyclesAdaptive(nullptr),
+	cyclesActiveGen(0u),
+	curSubRegionPixelIdx(0u),
+	curPixelPass(SOBOL_STARTOFFSET),
+	hasValidCyclesSample(false)
 {}
 
 SobolSampler::~SobolSampler() {
 }
 
+void SobolSampler::InitNewSampleCycles() {
+	const u_int *filmSubRegion = GetFilm().GetSubRegion();
+	const u_int subRegionWidth = filmSubRegion[1] - filmSubRegion[0] + 1u;
+
+	// Refresh immutable active-pixel snapshot only when a new compaction generation is published.
+	// TODO(GPU/A5): On GPU, run active-pixel compaction strictly between kernel launches;
+	// buckets must be valid only within a single list generation.
+	const u_int latestGen = cyclesAdaptive->GetGeneration();
+	if (!cyclesActiveList || (cyclesActiveGen != latestGen)) {
+		cyclesActiveList = cyclesAdaptive->GetActivePixels();
+		cyclesActiveGen = cyclesActiveList->generation;
+		pixelOffset = bucketSize;
+		passOffset = superSampling;
+	}
+
+	const u_int activeCount = static_cast<u_int>(cyclesActiveList->pixels.size());
+	if (activeCount == 0u) {
+		// All pixels converged (non-progressive mode): return cleanly without infinite loop
+		// and suppress splatting until the render thread exits on Film::GetConvergence() == 1.f.
+		hasValidCyclesSample = false;
+		pass = SOBOL_STARTOFFSET;
+		sample0 = filmSubRegion[0] + 0.5f;
+		sample1 = filmSubRegion[2] + 0.5f;
+		return;
+	}
+
+	const u_int effBucketSize = Min(bucketSize, activeCount);
+	const u_int activeBucketCount = overlapping * ((activeCount + effBucketSize - 1u) / effBucketSize);
+
+	passOffset++;
+	if (passOffset >= superSampling) {
+		pixelOffset++;
+		passOffset = 0u;
+
+		if (pixelOffset >= effBucketSize) {
+			*bucketIndex = cyclesActiveList->nextBucket.fetch_add(1u, std::memory_order_relaxed) % activeBucketCount;
+			pixelOffset = 0u;
+			passOffset = 0u;
+		}
+	}
+
+	u_int pos = (*bucketIndex / overlapping) * effBucketSize + pixelOffset;
+	if (pos >= activeCount) {
+		*bucketIndex = cyclesActiveList->nextBucket.fetch_add(1u, std::memory_order_relaxed) % activeBucketCount;
+		pixelOffset = 0u;
+		passOffset = 0u;
+		pos = (*bucketIndex / overlapping) * effBucketSize;
+		if (pos >= activeCount)
+			pos %= activeCount;
+	}
+
+	const u_int subRegionPixelIdx = cyclesActiveList->pixels[pos];
+	const u_int subRegionPixelX = subRegionPixelIdx % subRegionWidth;
+	const u_int subRegionPixelY = subRegionPixelIdx / subRegionWidth;
+
+	const u_int pixelX = filmSubRegion[0] + subRegionPixelX;
+	const u_int pixelY = filmSubRegion[2] + subRegionPixelY;
+
+	pass = sharedData->GetNewPixelPass(subRegionPixelIdx);
+	curSubRegionPixelIdx = subRegionPixelIdx;
+	curPixelPass = pass;
+	hasValidCyclesSample = true;
+
+	// Deterministic per-pixel scramble independent of bucketIndex so Sobol stratification
+	// and A/B half-sample pairing remain intact across active-list compactions.
+	u_int h = subRegionPixelX * 374761393u + subRegionPixelY * 668265263u + (*sharedData->seedBase) * 2147483647u;
+	h = (h ^ (h >> 13u)) * 1274126177u;
+	h ^= (h >> 16u);
+	TauswortheRandomGenerator pixelRng(h ? h : 1u);
+
+	sobolSequence.rng0 = pixelRng.floatValue();
+	sobolSequence.rng1 = pixelRng.floatValue();
+	sobolSequence.rngPass = pixelRng.uintValue();
+
+	sample0 = pixelX + sobolSequence.GetSample(pass, 0);
+	sample1 = pixelY + sobolSequence.GetSample(pass, 1);
+}
+
 void SobolSampler::InitNewSample() {
+	if (cyclesAdaptive) {
+		InitNewSampleCycles();
+		return;
+	}
+
 	const bool doImageSamples = (imageSamplesEnable && film);
 
 	const u_int *filmSubRegion;
@@ -271,6 +365,21 @@ void SobolSampler::RequestSamples(const SampleType smplType, const u_int size) {
 	pixelOffset = bucketSize * bucketSize;
 	passOffset = superSampling;
 
+	// Enable Cycles-style adaptive sampling only for CPU PATHCPU eye sampling
+	// (LUXCORE_ADAPTIVE_MODE=cycles, adaptiveStrength > 0, and sampler film == engine film).
+	// In default legacy mode cyclesAdaptive remains nullptr and all hot paths are unchanged.
+	cyclesAdaptive = nullptr;
+	cyclesActiveList.reset();
+	cyclesActiveGen = 0u;
+	hasValidCyclesSample = false;
+	if (CyclesAdaptiveSampling::IsCyclesModeEnabled() &&
+			imageSamplesEnable && film && (adaptiveStrength > 0.f) &&
+			(smplType != SCREEN_NORMALIZED_ONLY) && (smplType != ONLY_AOV_SAMPLE) &&
+			sharedData && sharedData->HasEngineFilm() &&
+			(std::addressof(GetFilm()) == std::addressof(sharedData->GetEngineFilm()))) {
+		cyclesAdaptive = GetFilm().GetOrCreateCyclesAdaptive(tileSize);
+	}
+
 	InitNewSample();
 }
 
@@ -288,6 +397,55 @@ float SobolSampler::GetSample(const u_int index) {
 }
 
 void SobolSampler::NextSample(const vector<SampleResult> &sampleResults) {
+	if (cyclesAdaptive) {
+		if (hasValidCyclesSample && film) {
+			switch (sampleType) {
+				case PIXEL_NORMALIZED_ONLY:
+					GetFilm().AddSampleCount(threadIndex, 1.0, 0.0);
+					break;
+				case SCREEN_NORMALIZED_ONLY:
+					GetFilm().AddSampleCount(threadIndex, 0.0, 1.0);
+					break;
+				case PIXEL_NORMALIZED_AND_SCREEN_NORMALIZED:
+					GetFilm().AddSampleCount(threadIndex, 1.0, 1.0);
+					break;
+				case ONLY_AOV_SAMPLE:
+					break;
+				default:
+					throw runtime_error("Unknown sample type in SobolSampler::NextSample(): " + ToString(sampleType));
+			}
+
+			// Standard filtered (3x3) splat to Film: active neighbors may still splat filter
+			// tails into converged pixels (acceptable); convergence itself is evaluated from
+			// the unfiltered per-pixel fullBuf/auxBuf accumulated below.
+			AtomicAddSamplesToFilm(sampleResults);
+
+			// Accumulate unfiltered radiance for this pixel into CyclesAdaptiveSampling
+			const ImagePipeline *ip = (GetFilm().GetImagePipelineCount() > 0u) ?
+					GetFilm().GetImagePipeline(0u) : nullptr;
+			Spectrum sampleRad(0.f);
+			for (const SampleResult &sr : sampleResults) {
+				if (!sr.IsValid())
+					continue;
+				if (sr.HasChannel(Film::RADIANCE_PER_PIXEL_NORMALIZED) && !sr.isHoldout) {
+					if (ip && (ip->radianceChannelScales.size() >= sr.radiance.Size()))
+						sampleRad += sr.GetSpectrum(ip->radianceChannelScales);
+					else {
+						for (u_int g = 0; g < sr.radiance.Size(); ++g)
+							sampleRad += sr.radiance[g];
+					}
+				}
+			}
+
+			const u_int sampleIdx = (curPixelPass >= SOBOL_STARTOFFSET) ?
+					(curPixelPass - SOBOL_STARTOFFSET) : 0u;
+			cyclesAdaptive->AddSample(curSubRegionPixelIdx, sampleIdx, sampleRad, GetFilm());
+		}
+
+		InitNewSampleCycles();
+		return;
+	}
+
 	if (film) {
 		switch (sampleType) {
 			case PIXEL_NORMALIZED_ONLY:
