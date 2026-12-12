@@ -54,6 +54,7 @@ public:
 		u_int adaptiveStep;    // Average samples per active pixel between convergence checks (default 16)
 		bool filterEnable;     // Enable 2-pass 3x3 neighbor dilation filter (default true)
 		bool progressive;      // Halve threshold & reset on full convergence instead of stopping (default false)
+		bool capEnable;        // Enable per-pixel growing sample cap L (default true; prevents firefly starvation)
 		float exposureOverride; // <= 0 means auto-calibrate from Film imagepipeline[0] or AutoLinear
 	};
 
@@ -99,10 +100,18 @@ public:
 	// while the final Film image continues to receive standard filtered (3x3) splats
 	// (which may still contribute small filter tails from active neighbors into converged pixels).
 	void AddSample(const u_int subRegionPixelIdx, const u_int sampleIndex,
-			const luxrays::Spectrum &radiance, Film &film);
+			const luxrays::Spectrum &radiance);
+
+	// Reports a thread-local batch of completed samples to the global counter (reduces atomic
+	// contention on totalSamplesAccum) and triggers a convergence check when due.
+	void ReportSamples(const u_int sampleCount, Film &film);
 
 	u_int GetGeneration() const {
 		return currentGeneration.load(std::memory_order_acquire);
+	}
+
+	u_int GetResetEpoch() const {
+		return resetEpoch.load(std::memory_order_acquire);
 	}
 
 	std::shared_ptr<const ActivePixelList> GetActivePixels() const;
@@ -115,10 +124,16 @@ public:
 	bool IsConverged() const { return fullyConverged.load(std::memory_order_acquire); }
 
 private:
+	struct PassCounts {
+		u_int activeCount;       // !converged && !capped
+		u_int unconvergedCount;  // !converged (including capped)
+		u_int cappedCount;       // !converged && capped (temporarily paused at sample cap L)
+	};
+
 	void InitMortonOrder(const u_int tileSize);
 	void CalibrateExposure(const Film &film);
 	void RunConvergenceUpdate(Film &film);
-	u_int RunConvergencePass(Film &film, const float effectiveThreshold, const bool resetConverged);
+	PassCounts RunConvergencePass(Film &film, const float effectiveThreshold, const bool resetConverged);
 	void FilterX();
 	void FilterY();
 
@@ -132,12 +147,14 @@ private:
 	//   fullBuf[idx*4 + 0..2]: sum of RGB radiance over all samples of this pixel
 	//   fullBuf[idx*4 + 3]:    sample count N of this pixel
 	//   auxBuf[idx*4 + 0..2]:  sum of RGB radiance over class-A samples only
-	//   auxBuf[idx*4 + 3]:     converged flag (0.0f = active, 1.0f = converged)
+	//   auxBuf[idx*4 + 3]:     converged flag (0.0f = unconverged, 1.0f = converged)
 	//   classACount[idx]:      exact count nA of class-A samples (avoids bias when N % 4 != 0
 	//                          due to asynchronous multi-threaded sample completion on CPU)
+	//   cappedFlags[idx]:      separate temporary pause flag (1 = N >= L, does not modify converged)
 	std::vector<float> fullBuf;
 	std::vector<float> auxBuf;
 	std::vector<u_int> classACount;
+	std::vector<uint8_t> cappedFlags;
 
 	// Fixed Morton traversal order over subRegion pixels (valid pixels only)
 	std::vector<u_int> mortonOrder;
@@ -146,6 +163,7 @@ private:
 	mutable std::mutex activeListMutex;
 	std::shared_ptr<const ActivePixelList> activeList;
 	std::atomic<u_int> currentGeneration;
+	std::atomic<u_int> resetEpoch;
 
 	// Scheduling and convergence state
 	std::atomic<uint64_t> totalSamplesAccum;
@@ -153,10 +171,11 @@ private:
 	std::atomic_flag checkInProgress;
 	std::atomic<bool> fullyConverged;
 
-	// Calibration & progressive state (accessed only by the thread holding checkInProgress)
+	// Calibration, sample cap & progressive state (accessed only by the thread holding checkInProgress)
 	bool exposureCalibrated;
 	float exposureScale;
 	float currentThreshold;
+	u_int currentSampleCap;
 	u_int checkCount;
 };
 

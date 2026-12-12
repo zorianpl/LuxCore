@@ -123,6 +123,8 @@ SobolSampler::SobolSampler(
 	bucketIndex(std::make_shared<u_int>(0)),
 	cyclesAdaptive(nullptr),
 	cyclesActiveGen(0u),
+	cyclesResetEpoch(0u),
+	cyclesPendingSamples(0u),
 	curSubRegionPixelIdx(0u),
 	curPixelPass(SOBOL_STARTOFFSET),
 	hasValidCyclesSample(false)
@@ -152,6 +154,8 @@ SobolSampler::SobolSampler(
 	bucketIndex(std::make_shared<u_int>(0)),
 	cyclesAdaptive(nullptr),
 	cyclesActiveGen(0u),
+	cyclesResetEpoch(0u),
+	cyclesPendingSamples(0u),
 	curSubRegionPixelIdx(0u),
 	curPixelPass(SOBOL_STARTOFFSET),
 	hasValidCyclesSample(false)
@@ -371,6 +375,8 @@ void SobolSampler::RequestSamples(const SampleType smplType, const u_int size) {
 	cyclesAdaptive = nullptr;
 	cyclesActiveList.reset();
 	cyclesActiveGen = 0u;
+	cyclesResetEpoch = 0u;
+	cyclesPendingSamples = 0u;
 	hasValidCyclesSample = false;
 	if (CyclesAdaptiveSampling::IsCyclesModeEnabled() &&
 			imageSamplesEnable && film && (adaptiveStrength > 0.f) &&
@@ -378,6 +384,8 @@ void SobolSampler::RequestSamples(const SampleType smplType, const u_int size) {
 			sharedData && sharedData->HasEngineFilm() &&
 			(std::addressof(GetFilm()) == std::addressof(sharedData->GetEngineFilm()))) {
 		cyclesAdaptive = GetFilm().GetOrCreateCyclesAdaptive(tileSize);
+		if (cyclesAdaptive)
+			cyclesResetEpoch = cyclesAdaptive->GetResetEpoch();
 	}
 
 	InitNewSample();
@@ -439,7 +447,23 @@ void SobolSampler::NextSample(const vector<SampleResult> &sampleResults) {
 
 			const u_int sampleIdx = (curPixelPass >= SOBOL_STARTOFFSET) ?
 					(curPixelPass - SOBOL_STARTOFFSET) : 0u;
-			cyclesAdaptive->AddSample(curSubRegionPixelIdx, sampleIdx, sampleRad, GetFilm());
+			cyclesAdaptive->AddSample(curSubRegionPixelIdx, sampleIdx, sampleRad);
+
+			// Batch global sample counter updates per sampler thread (every 256 samples, or smaller
+			// in the final tail when few pixels remain active) to reduce atomic contention.
+			const u_int curEpoch = cyclesAdaptive->GetResetEpoch();
+			if (cyclesResetEpoch != curEpoch) {
+				cyclesResetEpoch = curEpoch;
+				cyclesPendingSamples = 0u;
+			}
+			++cyclesPendingSamples;
+			const u_int activeCount = cyclesActiveList ?
+					static_cast<u_int>(cyclesActiveList->pixels.size()) : 256u;
+			const u_int batchLimit = Min(256u, Max(16u, activeCount));
+			if (cyclesPendingSamples >= batchLimit) {
+				cyclesAdaptive->ReportSamples(cyclesPendingSamples, GetFilm());
+				cyclesPendingSamples = 0u;
+			}
 		}
 
 		InitNewSampleCycles();

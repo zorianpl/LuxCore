@@ -166,6 +166,8 @@ private:
 	CyclesAdaptiveSampling *cyclesAdaptive;
 	std::shared_ptr<const CyclesAdaptiveSampling::ActivePixelList> cyclesActiveList;
 	u_int cyclesActiveGen;
+	u_int cyclesResetEpoch;
+	u_int cyclesPendingSamples;
 	u_int curSubRegionPixelIdx;
 	u_int curPixelPass;
 	bool hasValidCyclesSample;
