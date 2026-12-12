@@ -19,6 +19,10 @@
 #if !defined(LUXRAYS_DISABLE_OPENCL)
 
 #include <mutex>
+#include <cstdlib>
+#include <sstream>
+#include <iomanip>
+#include <iostream>
 #include <boost/lexical_cast.hpp>
 #include <boost/algorithm/string/replace.hpp>
 
@@ -353,6 +357,42 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 	advancePathsWorkGroupSize = Min(advancePathsWorkGroupSize, workGroupSize);
 	SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] AdvancePaths_MK_* workgroup size: " << advancePathsWorkGroupSize);
 
+	// Test option LUXCORE_SORT (CUDA only, performance measurements): the kernels
+	// exist only when the program was compiled with -DSLG_SORT_MODE
+	if (std::getenv("LUXCORE_SORT") && (intersectionDevice->GetDeviceDesc()->GetType() & DEVICE_TYPE_CUDA_ALL)) {
+		if (renderEngine->taskCount > 4194304u) {
+			SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort disabled: task count above 4194304");
+		} else {
+			static const char *sortNames[6] = { "GENERATE_NEXT_VERTEX_RAY", "RT_NEXT_VERTEX",
+				"DL_SAMPLE_BSDF", "RT_DL", "DL_ILLUMINATE", "HIT_OBJECT" };
+			// All sort kernels are always taken from the program, so the mask can change at run
+			// time (EnqueueSortBefore/After check the mask bit) without a new compilation
+			const std::string sortEnv = std::getenv("LUXCORE_SORT");
+			sortTraceLimit = std::getenv("LUXCORE_SORT_TRACE") ? std::atof(std::getenv("LUXCORE_SORT_TRACE")) : 0.0;
+			if (sortEnv == "auto")
+				SortAutoInit(std::getenv("LUXCORE_SORT_CANDIDATES") ? std::getenv("LUXCORE_SORT_CANDIDATES") : "0,53,63,52,49,37,21");
+			else {
+				sortAuto = false;
+				sortMask = (u_int)std::strtoul(sortEnv.c_str(), nullptr, 10) & 63u;
+			}
+			for (u_int i = 0; i < 6; ++i) {
+				CompileKernel(intersectionDevice, program, &sortKernel_HIST[i], &workGroupSize,
+						std::string("AdvancePaths_SORT_HIST_") + sortNames[i]);
+				CompileKernel(intersectionDevice, program, &sortKernel_SCATTER[i], &workGroupSize,
+						std::string("AdvancePaths_SORT_SCATTER_") + sortNames[i]);
+			}
+			CompileKernel(intersectionDevice, program, &sortKernel_SCAN, &workGroupSize, "AdvancePaths_SORT_SCAN");
+			CompileKernel(intersectionDevice, program, &sortKernel_OFF, &workGroupSize, "AdvancePaths_SORT_OFF");
+			if (sortAuto) {
+				// SortAutoInit() already logged the candidates
+			} else if (sortMask) {
+				SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort kernels enabled, mask " << sortMask);
+			} else {
+				SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort kernels compiled, mask 0 (no sorting)");
+			}
+		}
+	}
+
 	const double tEnd = WallClockTime();
 	SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Kernels compilation time: " << int((tEnd - tStart) * 1000.0) << "ms");
 
@@ -514,6 +554,16 @@ void PathOCLBaseOCLRenderThread::SetAllAdvancePathsKernelArgs(const u_int filmIn
 		SetAdvancePathsKernelArgs(advancePathsKernel_MK_NEXT_SAMPLE, filmIndex);
 	if (advancePathsKernel_MK_GENERATE_CAMERA_RAY)
 		SetAdvancePathsKernelArgs(advancePathsKernel_MK_GENERATE_CAMERA_RAY, filmIndex);
+	for (u_int i = 0; i < 6; ++i) {
+		if (sortKernel_HIST[i]) {
+			SetAdvancePathsKernelArgs(sortKernel_HIST[i], filmIndex);
+			SetAdvancePathsKernelArgs(sortKernel_SCATTER[i], filmIndex);
+		}
+	}
+	if (sortKernel_SCAN) {
+		SetAdvancePathsKernelArgs(sortKernel_SCAN, filmIndex);
+		SetAdvancePathsKernelArgs(sortKernel_OFF, filmIndex);
+	}
 }
 
 void PathOCLBaseOCLRenderThread::SetKernelArgs() {
@@ -545,24 +595,169 @@ void PathOCLBaseOCLRenderThread::SetKernelArgs() {
 	}
 }
 
+// LUXCORE_SORT=auto: parse the candidate list ("0,53,63") and the optional timing settings
+void PathOCLBaseOCLRenderThread::SortAutoInit(const std::string &cfg) {
+	sortAutoCandidates.clear();
+	if (cfg == "all") {
+		// Every combination of the 6 sort points (0 = no sorting)
+		for (u_int m = 0; m < 64; ++m)
+			sortAutoCandidates.push_back(m);
+	} else {
+		std::istringstream ss(cfg);
+		std::string item;
+		while (std::getline(ss, item, ','))
+			if (!item.empty())
+				sortAutoCandidates.push_back((u_int)std::strtoul(item.c_str(), nullptr, 10) & 63u);
+	}
+	if (sortAutoCandidates.empty())
+		sortAutoCandidates.push_back(0u);
+
+	if (const char *s = std::getenv("LUXCORE_SORT_AUTO_WARMUP")) sortAutoWarmup = std::atof(s);
+	if (const char *s = std::getenv("LUXCORE_SORT_AUTO_WARMUP_ITERS")) sortAutoWarmupIters = (u_int)std::atoi(s);
+	if (const char *s = std::getenv("LUXCORE_SORT_AUTO_SLICE")) sortAutoSlice = std::atof(s);
+	if (const char *s = std::getenv("LUXCORE_SORT_AUTO_ROUNDS")) sortAutoRounds = Max<u_int>(1u, (u_int)std::atoi(s));
+
+	sortAutoTime.assign(sortAutoCandidates.size(), 0.0);
+	sortAutoIters.assign(sortAutoCandidates.size(), 0u);
+	sortAutoRoundTime.assign(sortAutoCandidates.size(), 0.0);
+	sortAutoRoundIters.assign(sortAutoCandidates.size(), 0u);
+	sortAutoIndex = 0;
+	sortAutoRound = 0;
+	sortAutoWarmupDone = 0.0;
+	sortAutoWarmupItersDone = 0;
+	sortAutoSliceDone = 0.0;
+	sortAuto = (sortAutoCandidates.size() > 1);
+	sortMask = sortAutoCandidates[0];
+
+	SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: " << sortAutoCandidates.size() <<
+			" candidates (" << cfg << "), warmup " << sortAutoWarmup << " s and " << sortAutoWarmupIters << " iterations, slice " << sortAutoSlice <<
+			" s, rounds " << sortAutoRounds);
+}
+
+// Candidate timed at the current position: odd rounds go in reverse order, so no mask always
+// sits at the same place in the sequence
+u_int PathOCLBaseOCLRenderThread::SortAutoCandidate() const {
+	return (sortAutoRound % 2 == 0) ? sortAutoIndex : (u_int)sortAutoCandidates.size() - 1 - sortAutoIndex;
+}
+
+// Called after each batch of iterations (kernel time measured with FinishQueue, so the whole
+// batch ran with one mask). Warmup first, then each candidate for one slice, round robin.
+// LUXCORE_SORT_TRACE also works with a fixed mask.
+void PathOCLBaseOCLRenderThread::SortAutoUpdate(const double kernelTime, const u_int iterations) {
+	if (sortTraceTime < sortTraceLimit) {
+		sortTraceTime += kernelTime;
+		sortTraceIters += iterations;
+		std::cerr << "[PathOCLBaseRenderThread::" << threadIndex << "] Path sort trace: iteration " << sortTraceIters <<
+				" t " << std::fixed << std::setprecision(3) << sortTraceTime << " s mask " << sortMask <<
+				" batch " << iterations << " ms/iteration " << kernelTime * 1000.0 / Max<u_int>(iterations, 1u) << std::endl;
+	}
+
+	if (!sortAuto)
+		return;
+
+	if ((sortAutoWarmupDone < sortAutoWarmup) || (sortAutoWarmupItersDone < sortAutoWarmupIters)) {
+		sortAutoWarmupDone += kernelTime;
+		sortAutoWarmupItersDone += iterations;
+		return;
+	}
+
+	const u_int c = SortAutoCandidate();
+	sortAutoTime[c] += kernelTime;
+	sortAutoIters[c] += iterations;
+	sortAutoRoundTime[c] += kernelTime;
+	sortAutoRoundIters[c] += iterations;
+	sortAutoSliceDone += kernelTime;
+	if (sortAutoSliceDone < sortAutoSlice)
+		return;
+	sortAutoSliceDone = 0.0;
+
+	if (++sortAutoIndex >= sortAutoCandidates.size()) {
+		// One line per round on stderr, to see how much the timing of one mask varies
+		std::ostringstream r;
+		for (u_int i = 0; i < sortAutoCandidates.size(); ++i)
+			r << " " << sortAutoCandidates[i] << "=" << std::fixed << std::setprecision(3) <<
+					sortAutoRoundTime[i] * 1000.0 / Max<u_int>(sortAutoRoundIters[i], 1u) << "ms/" << sortAutoRoundIters[i];
+		std::cerr << "[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: round " << sortAutoRound <<
+				" ms/iteration/iterations" << r.str() << std::endl;
+		sortAutoRoundTime.assign(sortAutoCandidates.size(), 0.0);
+		sortAutoRoundIters.assign(sortAutoCandidates.size(), 0u);
+
+		sortAutoIndex = 0;
+		++sortAutoRound;
+	}
+	if (sortAutoRound < sortAutoRounds) {
+		sortMask = sortAutoCandidates[SortAutoCandidate()];
+		return;
+	}
+
+	// Done: keep the mask with the lowest time per iteration
+	u_int best = 0;
+	std::ostringstream res;
+	for (u_int i = 0; i < sortAutoCandidates.size(); ++i) {
+		const double t = sortAutoTime[i] * 1000.0 / Max<u_int>(sortAutoIters[i], 1u);
+		res << " " << sortAutoCandidates[i] << "=" << std::fixed << std::setprecision(3) << t << "ms";
+		if (t < sortAutoTime[best] * 1000.0 / Max<u_int>(sortAutoIters[best], 1u))
+			best = i;
+	}
+	sortMask = sortAutoCandidates[best];
+	sortAuto = false;
+	SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: ms/iteration" << res.str());
+	SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: chosen mask " << sortMask);
+	// Log messages from the render thread do not always reach the host application: print them too
+	std::cerr << "[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: ms/iteration" << res.str() << std::endl;
+	std::cerr << "[PathOCLBaseRenderThread::" << threadIndex << "] Path sort auto: chosen mask " << sortMask << std::endl;
+}
+
+// Test option LUXCORE_SORT (CUDA only, performance measurements)
+void PathOCLBaseOCLRenderThread::EnqueueSortBefore(const u_int index) {
+	if (!(sortMask & (1u << index)) || !sortKernel_HIST[index])
+		return;
+	const u_int taskCount = renderEngine->taskCount;
+	intersectionDevice->EnqueueKernel(sortKernel_HIST[index],
+			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	intersectionDevice->EnqueueKernel(sortKernel_SCAN,
+			HardwareDeviceRange(advancePathsWorkGroupSize), HardwareDeviceRange(advancePathsWorkGroupSize));
+	intersectionDevice->EnqueueKernel(sortKernel_SCATTER[index],
+			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+}
+
+void PathOCLBaseOCLRenderThread::EnqueueSortAfter(const u_int index) {
+	if (!(sortMask & (1u << index)) || !sortKernel_HIST[index])
+		return;
+	intersectionDevice->EnqueueKernel(sortKernel_OFF,
+			HardwareDeviceRange(advancePathsWorkGroupSize), HardwareDeviceRange(advancePathsWorkGroupSize));
+}
+
 void PathOCLBaseOCLRenderThread::EnqueueAdvancePathsKernel() {
 	const u_int taskCount = renderEngine->taskCount;
 
 	// Micro kernels version
+	EnqueueSortBefore(1);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_RT_NEXT_VERTEX,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortAfter(1);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_HIT_NOTHING,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortBefore(5);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_HIT_OBJECT,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortAfter(5);
+	EnqueueSortBefore(3);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_RT_DL,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortAfter(3);
+	EnqueueSortBefore(4);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_DL_ILLUMINATE,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortAfter(4);
+	EnqueueSortBefore(2);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_DL_SAMPLE_BSDF,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortAfter(2);
+	EnqueueSortBefore(0);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_GENERATE_NEXT_VERTEX_RAY,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
+	EnqueueSortAfter(0);
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_SPLAT_SAMPLE,
 			HardwareDeviceRange(taskCount), HardwareDeviceRange(advancePathsWorkGroupSize));
 	intersectionDevice->EnqueueKernel(advancePathsKernel_MK_NEXT_SAMPLE,

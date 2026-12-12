@@ -31,6 +31,127 @@
 // To: MK_HIT_NOTHING or MK_HIT_OBJECT or MK_RT_NEXT_VERTEX
 //------------------------------------------------------------------------------
 
+// Performance test (SLG_CUDA_LANE_STATS, set with -D at kernel compile time): on CUDA each
+// micro-kernel counts, per warp, how many threads have a path in its state. Cumulative
+// totals are printed every SLG_LANE_STATS_EVERY iterations. Only for measurements.
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_CUDA_LANE_STATS)
+#define SLG_LANE_STATS_EVERY 200u
+__device__ unsigned long long slgLaneStats[10][3]; // warps launched, warps with work, active threads
+__device__ unsigned int slgLaneIter;
+#define MK_LANE_STATS(k, isActive) { \
+	const unsigned int laneMask = __ballot_sync(0xffffffffu, (isActive)); \
+	if ((threadIdx.x & 31u) == 0u) { \
+		atomicAdd(&slgLaneStats[k][0], 1ull); \
+		if (laneMask) { \
+			atomicAdd(&slgLaneStats[k][1], 1ull); \
+			atomicAdd(&slgLaneStats[k][2], (unsigned long long)__popc(laneMask)); \
+		} \
+	} \
+}
+#define MK_LANE_STATS_PRINT() { \
+	if (gid == 0) { \
+		const unsigned int it = atomicAdd(&slgLaneIter, 1u) + 1u; \
+		if (it % SLG_LANE_STATS_EVERY == 0u) { \
+			for (int k = 0; k < 10; ++k) \
+				printf("SLG_LANES it=%u k=%d warps=%llu busy=%llu lanes=%llu\n", it, k, \
+						slgLaneStats[k][0], slgLaneStats[k][1], slgLaneStats[k][2]); \
+		} \
+	} \
+}
+#else
+#define MK_LANE_STATS(k, isActive)
+#define MK_LANE_STATS_PRINT()
+#endif
+
+// Performance test (SLG_CUDA_LOCAL_TMP, set with -D at kernel compile time):
+// on CUDA the GPUTask temporaries are kernel locals instead of global memory.
+// They are written and read inside one kernel, so locals stay in L1.
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_CUDA_LOCAL_TMP)
+#define GPUTASK_TMP_DECL(type, name) type name##Local
+#define GPUTASK_TMP(task, name) (&name##Local)
+#else
+#define GPUTASK_TMP_DECL(type, name)
+#define GPUTASK_TMP(task, name) (&(task)->name)
+#endif
+
+// Performance test (SLG_SORT_MODE defined with -D at kernel compile time, CUDA only; the bit mask
+// LUXCORE_SORT is read at run time, so the same compiled kernels serve every mask):
+// before the selected micro-kernels the paths are compacted with a 2-key counting sort,
+// so the first warps get only paths in the kernel state (full warps, no idle threads).
+// The kernel reads the sorted index through get_global_id(0). Only for measurements.
+// Bits: 1 GENERATE_NEXT_VERTEX_RAY, 2 RT_NEXT_VERTEX, 4 DL_SAMPLE_BSDF, 8 RT_DL,
+// 16 DL_ILLUMINATE, 32 HIT_OBJECT
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_SORT_MODE)
+#define SLG_SORT_MAX 4194304u
+__device__ unsigned int slgSortIdx[SLG_SORT_MAX];
+__device__ unsigned int slgSortCounts[2];
+__device__ unsigned int slgSortOffsets[2];
+
+// Key 0 = path in the kernel state, 1 = any other path
+__forceinline__ void SlgSortHistogram(__global GPUTaskState *tasksState, const PathState target) {
+	const unsigned int t = blockIdx.x * blockDim.x + threadIdx.x;
+	const unsigned int active = __ballot_sync(0xffffffffu, tasksState[t].state == target);
+	if ((threadIdx.x & 31u) == 0u) {
+		const unsigned int n = __popc(active);
+		if (n)
+			atomicAdd(&slgSortCounts[0], n);
+		if (n != 32u)
+			atomicAdd(&slgSortCounts[1], 32u - n);
+	}
+}
+
+__forceinline__ void SlgSortScatter(__global GPUTaskState *tasksState, const PathState target) {
+	const unsigned int t = blockIdx.x * blockDim.x + threadIdx.x;
+	const bool isActive = (tasksState[t].state == target);
+	const unsigned int active = __ballot_sync(0xffffffffu, isActive);
+	const unsigned int lane = threadIdx.x & 31u;
+	const unsigned int n = __popc(active);
+	unsigned int base0 = 0u, base1 = 0u;
+	if (lane == 0u) {
+		if (n)
+			base0 = atomicAdd(&slgSortOffsets[0], n);
+		if (n != 32u)
+			base1 = atomicAdd(&slgSortOffsets[1], 32u - n);
+	}
+	base0 = __shfl_sync(0xffffffffu, base0, 0);
+	base1 = __shfl_sync(0xffffffffu, base1, 0);
+	const unsigned int below = (1u << lane) - 1u;
+	slgSortIdx[isActive ? (base0 + __popc(active & below)) : (base1 + __popc(~active & below))] = t;
+}
+
+#define SLG_SORT_KERNELS(NAME, STATE) \
+__kernel void AdvancePaths_SORT_HIST_##NAME(KERNEL_ARGS) { SlgSortHistogram(tasksState, STATE); } \
+__kernel void AdvancePaths_SORT_SCATTER_##NAME(KERNEL_ARGS) { SlgSortScatter(tasksState, STATE); }
+
+SLG_SORT_KERNELS(GENERATE_NEXT_VERTEX_RAY, MK_GENERATE_NEXT_VERTEX_RAY)
+SLG_SORT_KERNELS(RT_NEXT_VERTEX, MK_RT_NEXT_VERTEX)
+SLG_SORT_KERNELS(DL_SAMPLE_BSDF, MK_DL_SAMPLE_BSDF)
+SLG_SORT_KERNELS(RT_DL, MK_RT_DL)
+SLG_SORT_KERNELS(DL_ILLUMINATE, MK_DL_ILLUMINATE)
+SLG_SORT_KERNELS(HIT_OBJECT, MK_HIT_OBJECT)
+
+// Counts to start offsets (one thread), clear counts, switch the sorted index on
+__kernel void AdvancePaths_SORT_SCAN(
+		KERNEL_ARGS
+		) {
+	if (blockIdx.x * blockDim.x + threadIdx.x != 0)
+		return;
+	slgSortOffsets[0] = 0u;
+	slgSortOffsets[1] = slgSortCounts[0];
+	slgSortCounts[0] = 0u;
+	slgSortCounts[1] = 0u;
+	slgSortIdxPtr = slgSortIdx;
+}
+
+// Switch the sorted index off (one thread)
+__kernel void AdvancePaths_SORT_OFF(
+		KERNEL_ARGS
+		) {
+	if (blockIdx.x * blockDim.x + threadIdx.x == 0)
+		slgSortIdxPtr = 0;
+}
+#endif
+
 __kernel void AdvancePaths_MK_RT_NEXT_VERTEX(
 		KERNEL_ARGS
 		) {
@@ -49,6 +170,8 @@ __kernel void AdvancePaths_MK_RT_NEXT_VERTEX(
 	else
 		return;
 #endif
+	MK_LANE_STATS_PRINT();
+	MK_LANE_STATS(0, pathState == MK_RT_NEXT_VERTEX);
 	if (pathState != MK_RT_NEXT_VERTEX)
 		return;
 
@@ -73,11 +196,12 @@ __kernel void AdvancePaths_MK_RT_NEXT_VERTEX(
 	taskState->seedPassThroughEvent = seedPassThroughEvent;
 
 	int throughShadowTransparency = taskState->throughShadowTransparency;
+	GPUTASK_TMP_DECL(HitPoint, tmpHitPoint);
 	const bool continueToTrace = Scene_Intersect(taskConfig,
 			EYE_RAY | ((pathInfo->depth.depth == 0) ? CAMERA_RAY : INDIRECT_RAY),
 			&throughShadowTransparency,
 			&pathInfo->volume,
-			&tasks[gid].tmpHitPoint,
+			GPUTASK_TMP(&tasks[gid], tmpHitPoint),
 			passThroughEvent,
 			&rays[gid], &rayHits[gid], &taskState->bsdf,
 			&connectionThroughput, VLOAD3F(taskState->throughput.c),
@@ -125,6 +249,7 @@ __kernel void AdvancePaths_MK_HIT_NOTHING(
 	else
 		return;
 #endif
+	MK_LANE_STATS(1, pathState == MK_HIT_NOTHING);
 	if (pathState != MK_HIT_NOTHING)
 		return;
 
@@ -215,6 +340,7 @@ __kernel void AdvancePaths_MK_HIT_OBJECT(
 	else
 		return;
 #endif
+	MK_LANE_STATS(2, pathState == MK_HIT_OBJECT);
 	if (pathState != MK_HIT_OBJECT)
 		return;
 
@@ -462,6 +588,7 @@ __kernel void AdvancePaths_MK_RT_DL(
 	else
 		return;
 #endif
+	MK_LANE_STATS(3, pathState == MK_RT_DL);
 	if (pathState != MK_RT_DL)
 		return;
 
@@ -487,14 +614,16 @@ __kernel void AdvancePaths_MK_RT_DL(
 	taskDirectLight->seedPassThroughEvent = seedPassThroughEvent;
 
 	int throughShadowTransparency = taskDirectLight->throughShadowTransparency;
+	GPUTASK_TMP_DECL(HitPoint, tmpHitPoint);
+	GPUTASK_TMP_DECL(BSDF, tmpBsdf);
 	const bool continueToTrace =
 		Scene_Intersect(taskConfig,
 			EYE_RAY | SHADOW_RAY,
 			&throughShadowTransparency,
 			&directLightVolInfos[gid],
-			&task->tmpHitPoint,
+			GPUTASK_TMP(task, tmpHitPoint),
 			passThroughEvent,
-			&rays[gid], &rayHits[gid], &task->tmpBsdf,
+			&rays[gid], &rayHits[gid], GPUTASK_TMP(task, tmpBsdf),
 			&connectionThroughput, WHITE,
 			NULL,
 			true
@@ -574,6 +703,7 @@ __kernel void AdvancePaths_MK_DL_ILLUMINATE(
 	else
 		return;
 #endif
+	MK_LANE_STATS(4, pathState == MK_DL_ILLUMINATE);
 	if (pathState != MK_DL_ILLUMINATE)
 		return;
 
@@ -605,13 +735,14 @@ __kernel void AdvancePaths_MK_DL_ILLUMINATE(
 	// It will set eventually to true if the light is visible
 	taskDirectLight->directLightResult = NOT_VISIBLE;
 
+	GPUTASK_TMP_DECL(HitPoint, tmpHitPoint);
 	if (!BSDF_IsDelta(bsdf
 			MATERIALS_PARAM) &&
 			DirectLight_Illuminate(
 				bsdf,
 				&rays[gid],
 				worldCenterX, worldCenterY, worldCenterZ, worldRadius,
-				&task->tmpHitPoint,
+				GPUTASK_TMP(task, tmpHitPoint),
 				rays[gid].time,
 				Sampler_GetSample(taskConfig, sampleOffset + IDX_DIRECTLIGHT_X SAMPLER_PARAM),
 				Sampler_GetSample(taskConfig, sampleOffset + IDX_DIRECTLIGHT_Y SAMPLER_PARAM),
@@ -654,6 +785,7 @@ __kernel void AdvancePaths_MK_DL_SAMPLE_BSDF(
 	else
 		return;
 #endif
+	MK_LANE_STATS(5, pathState == MK_DL_SAMPLE_BSDF);
 	if (pathState != MK_DL_SAMPLE_BSDF)
 		return;
 
@@ -674,12 +806,13 @@ __kernel void AdvancePaths_MK_DL_SAMPLE_BSDF(
 	// End of variables setup
 	//--------------------------------------------------------------------------
 
+	GPUTASK_TMP_DECL(PathDepthInfo, tmpPathDepthInfo);
 	if (DirectLight_BSDFSampling(
 			taskConfig,
 			&tasksDirectLight[gid].illumInfo,
 			rays[gid].time, sampleResult->lastPathVertex,
 			pathInfo,
-			&task->tmpPathDepthInfo,
+			GPUTASK_TMP(task, tmpPathDepthInfo),
 			&taskState->bsdf,
 			VLOAD3F(&rays[gid].d.x)
 			LIGHTS_PARAM)) {
@@ -735,6 +868,7 @@ __kernel void AdvancePaths_MK_GENERATE_NEXT_VERTEX_RAY(
 	else
 		return;
 #endif
+	MK_LANE_STATS(6, pathState == MK_GENERATE_NEXT_VERTEX_RAY);
 	if (pathState != MK_GENERATE_NEXT_VERTEX_RAY)
 		return;
 
@@ -893,6 +1027,7 @@ __kernel void AdvancePaths_MK_SPLAT_SAMPLE(
 	else
 		return;
 #endif
+	MK_LANE_STATS(7, pathState == MK_SPLAT_SAMPLE);
 	if (pathState != MK_SPLAT_SAMPLE)
 		return;
 
@@ -995,6 +1130,7 @@ __kernel void AdvancePaths_MK_NEXT_SAMPLE(
 	else
 		return;
 #endif
+	MK_LANE_STATS(8, pathState == MK_NEXT_SAMPLE);
 	if (pathState != MK_NEXT_SAMPLE)
 		return;
 
@@ -1068,6 +1204,7 @@ __kernel void AdvancePaths_MK_GENERATE_CAMERA_RAY(
 	else
 		return;
 #endif
+	MK_LANE_STATS(9, pathState == MK_GENERATE_CAMERA_RAY);
 	if (pathState != MK_GENERATE_CAMERA_RAY)
 		return;
 

@@ -291,6 +291,34 @@ protected:
 	luxrays::HardwareDeviceKernel *advancePathsKernel_MK_SPLAT_SAMPLE;
 	luxrays::HardwareDeviceKernel *advancePathsKernel_MK_NEXT_SAMPLE;
 	luxrays::HardwareDeviceKernel *advancePathsKernel_MK_GENERATE_CAMERA_RAY;
+	// Test option LUXCORE_SORT (CUDA only, performance measurements)
+	// index: 0 GENERATE_NEXT_VERTEX_RAY, 1 RT_NEXT_VERTEX, 2 DL_SAMPLE_BSDF, 3 RT_DL, 4 DL_ILLUMINATE, 5 HIT_OBJECT
+	luxrays::HardwareDeviceKernel *sortKernel_HIST[6];
+	luxrays::HardwareDeviceKernel *sortKernel_SCATTER[6];
+	luxrays::HardwareDeviceKernel *sortKernel_SCAN;
+	luxrays::HardwareDeviceKernel *sortKernel_OFF;
+	u_int sortMask;
+	// LUXCORE_SORT=auto: candidate masks are timed during the first passes, then the
+	// fastest one is kept (the image is correct with any mask)
+	bool sortAuto;
+	std::vector<u_int> sortAutoCandidates;
+	std::vector<double> sortAutoTime;
+	std::vector<u_int> sortAutoIters;
+	std::vector<double> sortAutoRoundTime;
+	std::vector<u_int> sortAutoRoundIters;
+	u_int sortAutoIndex, sortAutoRound, sortAutoRounds;
+	double sortAutoWarmup, sortAutoWarmupDone, sortAutoSlice, sortAutoSliceDone;
+	// Warmup also counted in iterations: the first iterations run faster (all paths start in
+	// phase), so a mask timed there looks better than it is
+	u_int sortAutoWarmupIters, sortAutoWarmupItersDone;
+	u_int SortAutoCandidate() const;
+	// LUXCORE_SORT_TRACE=<s>: time of every batch during the first <s> seconds on stderr
+	double sortTraceLimit, sortTraceTime;
+	u_int sortTraceIters;
+	void SortAutoInit(const std::string &cfg);
+	void SortAutoUpdate(const double kernelTime, const u_int iterations);
+	void EnqueueSortBefore(const u_int index);
+	void EnqueueSortAfter(const u_int index);
 	size_t advancePathsWorkGroupSize;
 	luxrays::HardwareDeviceKernel *adaptiveClearKernel;
 	size_t adaptiveClearWorkGroupSize;

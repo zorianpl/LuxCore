@@ -83,6 +83,26 @@ PathOCLBaseRenderEngine::PathOCLBaseRenderEngine(RenderConfigRef rcfg,
 			vector<string> compileOpts;
 			compileOpts.push_back("--use_fast_math");
 
+			// Test option: extra NVRTC options from the environment, separated by spaces
+			// (for example LUXCORE_CUDA_OPTS="--maxrregcount=168"). Used only for performance measurements.
+			if (const char *extraOpts = std::getenv("LUXCORE_CUDA_OPTS")) {
+				std::istringstream extraStream(extraOpts);
+				std::string opt;
+				while (extraStream >> opt) {
+					compileOpts.push_back(opt);
+					SLG_LOG("[" << devs[i]->GetName() << "] Extra CUDA compile option: " << opt);
+				}
+			}
+
+			// Test option: LUXCORE_SORT=<bit mask> compacts the paths before selected micro-kernels
+			// (bits listed in pathoclbase_kernels_micro.cl). Used only for performance measurements.
+			// The define only adds the sort kernels; the mask itself is read at run time, so one
+			// compiled program (one kernel cache entry) serves every mask.
+			if (const char *sortMode = std::getenv("LUXCORE_SORT")) {
+				compileOpts.push_back("-DSLG_SORT_MODE=1");
+				SLG_LOG("[" << devs[i]->GetName() << "] Path sort mode: " << sortMode);
+			}
+
 			hwDev->SetAdditionalCompileOpts(compileOpts);
 		}
 	}
