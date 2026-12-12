@@ -196,6 +196,8 @@ CyclesAdaptiveSampling::CyclesAdaptiveSampling(const Film &film, const u_int til
 	checkCount(0u)
 {
 	checkInProgress.clear();
+	deviceBackend = nullptr;
+	deviceFinalActiveCount = 0u;
 	subRegion[0] = subRegion[1] = subRegion[2] = subRegion[3] = 0u;
 	Reset(film, tileSize);
 }
@@ -425,6 +427,59 @@ std::shared_ptr<const CyclesAdaptiveSampling::ActivePixelList> CyclesAdaptiveSam
 	return GetActivePixels();
 }
 
+u_int CyclesAdaptiveSampling::RunDeviceCheck(Film &film, DeviceBackend &backend) {
+	while (checkInProgress.test_and_set(std::memory_order_acquire)) {
+		// Reset() may be running
+	}
+
+	deviceBackend = &backend;
+	deviceFinalActiveCount = 0u;
+	RunConvergenceUpdate(film);
+	deviceBackend = nullptr;
+
+	checkInProgress.clear(std::memory_order_release);
+
+	return deviceFinalActiveCount;
+}
+
+bool CyclesAdaptiveSampling::ComputeAverageLuminance(float &avgY) {
+	if (deviceBackend)
+		return deviceBackend->AverageLuminance(avgY) && (avgY > 0.f);
+
+	// Average luminance from unfiltered fullBuf (mirrors AutoLinearToneMap)
+	double totalY = 0.0;
+	u_int validCount = 0u;
+	for (u_int i = 0; i < subRegionPixelCount; ++i) {
+		const size_t base = static_cast<size_t>(i) * 4u;
+		const float n = fullBuf[base + 3u];
+		if (n > 0.f) {
+			const float invN = 1.f / n;
+			const Spectrum avg(fullBuf[base + 0u] * invN, fullBuf[base + 1u] * invN, fullBuf[base + 2u] * invN);
+			const float y = avg.Y();
+			if (std::isfinite(y) && y > 0.f) {
+				totalY += static_cast<double>(y);
+				++validCount;
+			}
+		}
+	}
+
+	avgY = (validCount > 0u) ? static_cast<float>(totalY / validCount) : 0.f;
+	return (avgY > 0.f);
+}
+
+CyclesAdaptiveSampling::PassCounts CyclesAdaptiveSampling::DoConvergencePass(Film &film,
+		const float effectiveThreshold, const bool resetConverged) {
+	if (!deviceBackend)
+		return RunConvergencePass(film, effectiveThreshold, resetConverged);
+
+	const bool useCap = config.capEnable && (currentSampleCap > 0u) && (currentSampleCap < kMaxSampleCap);
+	u_int c[4];
+	deviceBackend->Pass(effectiveThreshold, resetConverged, useCap ? currentSampleCap : 0u,
+			config.maxSamples, exposureScale, resolvedMinSamples, c);
+	PassCounts counts{ c[0], c[1], c[2], c[3] };
+	return counts;
+}
+
 void CyclesAdaptiveSampling::CalibrateExposure(const Film &film) {
 	if (exposureCalibrated)
 		return;
@@ -465,25 +520,8 @@ void CyclesAdaptiveSampling::CalibrateExposure(const Film &film) {
 		scale = explicitScale;
 		source = "tonemap";
 	} else {
-		// Compute average luminance from unfiltered fullBuf (mirrors AutoLinearToneMap)
-		double totalY = 0.0;
-		u_int validCount = 0u;
-		for (u_int i = 0; i < subRegionPixelCount; ++i) {
-			const size_t base = static_cast<size_t>(i) * 4u;
-			const float n = fullBuf[base + 3u];
-			if (n > 0.f) {
-				const float invN = 1.f / n;
-				const Spectrum avg(fullBuf[base + 0u] * invN, fullBuf[base + 1u] * invN, fullBuf[base + 2u] * invN);
-				const float y = avg.Y();
-				if (std::isfinite(y) && y > 0.f) {
-					totalY += static_cast<double>(y);
-					++validCount;
-				}
-			}
-		}
-
-		const float avgY = (validCount > 0u) ? static_cast<float>(totalY / validCount) : 0.f;
-		if (avgY > 0.f) {
+		float avgY = 0.f;
+		if (ComputeAverageLuminance(avgY)) {
 			if (film.GetImagePipelineCount() > 0u)
 				scale = AutoLinearToneMap::CalcLinearToneMapScale(film, 0u, avgY);
 			else
@@ -707,7 +745,7 @@ void CyclesAdaptiveSampling::RunConvergenceUpdate(Film &film) {
 	++checkCount;
 
 	// Cycles multiplies user threshold by 5.0 internally (intern/cycles/scene/integrator.cpp:519)
-	PassCounts counts = RunConvergencePass(film, currentThreshold * 5.f, false);
+	PassCounts counts = DoConvergencePass(film, currentThreshold * 5.f, false);
 
 	const u_int minActiveThreshold = Max(1u, Min(16384u, subRegionPixelCount / 200u));
 	const u_int maxCapLimit = (config.maxSamples > 0u) ? Min(kMaxSampleCap, config.maxSamples) : kMaxSampleCap;
@@ -737,13 +775,13 @@ void CyclesAdaptiveSampling::RunConvergenceUpdate(Film &film) {
 					(static_cast<double>(counts.cappedCount) > capFracPixels);
 			if (manyCapped) {
 				currentSampleCap = Min(currentSampleCap * 2u, maxCapLimit);
-				counts = RunConvergencePass(film, currentThreshold * 5.f, false);
+				counts = DoConvergencePass(film, currentThreshold * 5.f, false);
 			} else if (currentThreshold > 1e-5f) {
 				currentThreshold *= 0.5f;
-				counts = RunConvergencePass(film, currentThreshold * 5.f, true);
+				counts = DoConvergencePass(film, currentThreshold * 5.f, true);
 			} else if (canRaiseCap) {
 				currentSampleCap = Min(currentSampleCap * 2u, maxCapLimit);
-				counts = RunConvergencePass(film, currentThreshold * 5.f, false);
+				counts = DoConvergencePass(film, currentThreshold * 5.f, false);
 			} else {
 				break;
 			}
@@ -752,6 +790,14 @@ void CyclesAdaptiveSampling::RunConvergenceUpdate(Film &film) {
 		if (counts.activeCount == 0u) {
 			if ((config.maxSamples > 0u) && (counts.saturatedCount >= subRegionPixelCount)) {
 				allMaxSamplesReached = true;
+			} else if (deviceBackend) {
+				// Guard against degenerate zero-variance scenes (device: respects hard maxSamples)
+				const u_int reactivated = deviceBackend->ResetAll();
+				counts.activeCount = reactivated;
+				counts.unconvergedCount = reactivated;
+				counts.cappedCount = 0u;
+				if (reactivated == 0u)
+					allMaxSamplesReached = true;
 			} else if (config.maxSamples > 0u) {
 				// Guard against degenerate zero-variance scenes while respecting hard maxSamples
 				const float maxSamplesFloat = static_cast<float>(config.maxSamples);
@@ -797,14 +843,18 @@ void CyclesAdaptiveSampling::RunConvergenceUpdate(Film &film) {
 			while ((counts.activeCount < minActiveThreshold) && (counts.cappedCount > 0u) &&
 					(currentSampleCap < maxCapLimit) && (raises < 16)) {
 				currentSampleCap = Min(currentSampleCap * 2u, maxCapLimit);
-				counts = RunConvergencePass(film, currentThreshold * 5.f, false);
+				counts = DoConvergencePass(film, currentThreshold * 5.f, false);
 				++raises;
 			}
 		}
 	}
 
 	std::vector<u_int> newActive;
-	if (!stopTailTriggered && !allMaxSamplesReached) {
+	if (deviceBackend) {
+		// Filter and compaction on the device; the host active list is not used
+		deviceFinalActiveCount = (!stopTailTriggered && !allMaxSamplesReached && (counts.activeCount > 0u)) ?
+				deviceBackend->FilterAndCompact(config.filterEnable && (counts.activeCount < subRegionPixelCount)) : 0u;
+	} else if (!stopTailTriggered && !allMaxSamplesReached) {
 		if (config.filterEnable && (counts.activeCount > 0u) && (counts.activeCount < subRegionPixelCount)) {
 			FilterX();
 			FilterY();
@@ -817,7 +867,7 @@ void CyclesAdaptiveSampling::RunConvergenceUpdate(Film &film) {
 				newActive.push_back(idx);
 		}
 	}
-	const u_int finalActiveCount = static_cast<u_int>(newActive.size());
+	const u_int finalActiveCount = deviceBackend ? deviceFinalActiveCount : static_cast<u_int>(newActive.size());
 
 	// Update diagnostic NOISE channel for pixels re-activated by the 3x3 neighbor filter
 	if (!stopTailTriggered && !allMaxSamplesReached &&

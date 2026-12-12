@@ -531,6 +531,11 @@ void PathOCLBaseOCLRenderThread::InitAdaptiveBuffers() {
 		intersectionDevice->FreeBuffer(&adaptiveStateBuff);
 		intersectionDevice->FreeBuffer(&adaptiveAuxBuff);
 		intersectionDevice->FreeBuffer(&adaptiveClassACountBuff);
+		intersectionDevice->FreeBuffer(&adaptiveCappedBuff);
+		intersectionDevice->FreeBuffer(&adaptiveMaskBuff);
+		intersectionDevice->FreeBuffer(&adaptiveMask2Buff);
+		intersectionDevice->FreeBuffer(&adaptiveMortonOrderBuff);
+		intersectionDevice->FreeBuffer(&adaptiveCountersBuff);
 		adaptiveSubRegionPixelCount = 0u;
 		return;
 	}
@@ -576,6 +581,22 @@ void PathOCLBaseOCLRenderThread::InitAdaptiveBuffers() {
 	intersectionDevice->AllocBufferRW(&adaptiveClassACountBuff, nullptr,
 			sizeof(u_int) * filmRegionPixelCount, "CyclesAdaptive ClassACount");
 
+	// G3: convergence check on the device
+	intersectionDevice->AllocBufferRW(&adaptiveCappedBuff, nullptr,
+			sizeof(u_char) * filmRegionPixelCount, "CyclesAdaptive Capped");
+	intersectionDevice->AllocBufferRW(&adaptiveMaskBuff, nullptr,
+			sizeof(u_char) * filmRegionPixelCount, "CyclesAdaptive Mask");
+	intersectionDevice->AllocBufferRW(&adaptiveMask2Buff, nullptr,
+			sizeof(u_char) * filmRegionPixelCount, "CyclesAdaptive Mask2");
+	intersectionDevice->AllocBufferRW(&adaptiveMortonOrderBuff, nullptr,
+			sizeof(u_int) * filmRegionPixelCount, "CyclesAdaptive MortonOrder");
+	intersectionDevice->EnqueueWriteBuffer(adaptiveMortonOrderBuff, CL_TRUE,
+			sizeof(u_int) * filmRegionPixelCount, mortonOrder.data());
+	intersectionDevice->AllocBufferRW(&adaptiveCountersBuff, nullptr,
+			sizeof(u_int) * 8u, "CyclesAdaptive Counters");
+
+	adaptiveSubRegionWidth = subW;
+	adaptiveSubRegionHeight = subH;
 	adaptiveSubRegionPixelCount = filmRegionPixelCount;
 
 	const string msg = "[CyclesAdaptive] Enabled on GPU (subRegion=" +

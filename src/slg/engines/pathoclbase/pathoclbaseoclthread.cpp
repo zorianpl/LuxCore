@@ -117,6 +117,13 @@ PathOCLBaseOCLRenderThread::PathOCLBaseOCLRenderThread(const u_int index,
 	adaptiveStateBuff = nullptr;
 	adaptiveAuxBuff = nullptr;
 	adaptiveClassACountBuff = nullptr;
+	adaptiveCappedBuff = nullptr;
+	adaptiveMaskBuff = nullptr;
+	adaptiveMask2Buff = nullptr;
+	adaptiveMortonOrderBuff = nullptr;
+	adaptiveCountersBuff = nullptr;
+	adaptiveSubRegionWidth = 0u;
+	adaptiveSubRegionHeight = 0u;
 	adaptiveSubRegionPixelCount = 0u;
 	adaptiveGeneration = 0u;
 
@@ -135,6 +142,16 @@ PathOCLBaseOCLRenderThread::PathOCLBaseOCLRenderThread(const u_int index,
 	advancePathsKernel_MK_GENERATE_CAMERA_RAY = nullptr;
 	adaptiveClearKernel = nullptr;
 	adaptiveClearWorkGroupSize = 0;
+	adaptiveExposureKernel = nullptr;
+	adaptiveExposureWorkGroupSize = 0;
+	adaptiveConvergenceKernel = nullptr;
+	adaptiveConvergenceWorkGroupSize = 0;
+	adaptiveResetAllKernel = nullptr;
+	adaptiveResetAllWorkGroupSize = 0;
+	adaptiveFilterKernel = nullptr;
+	adaptiveFilterWorkGroupSize = 0;
+	adaptiveCompactKernel = nullptr;
+	adaptiveCompactWorkGroupSize = 0;
 	for (u_int i = 0; i < 6; ++i) {
 		sortKernel_HIST[i] = nullptr;
 		sortKernel_SCATTER[i] = nullptr;
@@ -183,6 +200,11 @@ PathOCLBaseOCLRenderThread::~PathOCLBaseOCLRenderThread() {
 	delete advancePathsKernel_MK_NEXT_SAMPLE;
 	delete advancePathsKernel_MK_GENERATE_CAMERA_RAY;
 	delete adaptiveClearKernel;
+	delete adaptiveExposureKernel;
+	delete adaptiveConvergenceKernel;
+	delete adaptiveResetAllKernel;
+	delete adaptiveFilterKernel;
+	delete adaptiveCompactKernel;
 	for (u_int i = 0; i < 6; ++i) {
 		delete sortKernel_HIST[i];
 		delete sortKernel_SCATTER[i];
@@ -276,6 +298,11 @@ void PathOCLBaseOCLRenderThread::Stop() {
 	intersectionDevice->FreeBuffer(&adaptiveStateBuff);
 	intersectionDevice->FreeBuffer(&adaptiveAuxBuff);
 	intersectionDevice->FreeBuffer(&adaptiveClassACountBuff);
+	intersectionDevice->FreeBuffer(&adaptiveCappedBuff);
+	intersectionDevice->FreeBuffer(&adaptiveMaskBuff);
+	intersectionDevice->FreeBuffer(&adaptiveMask2Buff);
+	intersectionDevice->FreeBuffer(&adaptiveMortonOrderBuff);
+	intersectionDevice->FreeBuffer(&adaptiveCountersBuff);
 	adaptiveSubRegionPixelCount = 0u;
 
 	started = false;

@@ -120,6 +120,27 @@ public:
 			const std::vector<const float *> &radianceGroups, const u_int filmWidth,
 			const float *aux4, const u_int *classA);
 
+	// GPU step G3 (PATHOCL): the per-pixel work (convergence pass, 3x3 filter, compaction
+	// of the active list) runs on the device; this object keeps only the decision logic
+	// (progressive/stop, sample cap L, maxSamples, stop tail, logs).
+	class DeviceBackend {
+	public:
+		virtual ~DeviceBackend() { }
+		// One convergence pass; counts[0..3] = active, unconverged, capped, saturated
+		virtual void Pass(const float effectiveThreshold, const bool resetConverged,
+				const u_int sampleCap, const u_int maxSamples, const float exposureScale,
+				const u_int minSamples, u_int counts[4]) = 0;
+		// Average luminance of the unfiltered radiance (exposure calibration)
+		virtual bool AverageLuminance(float &avgY) = 0;
+		// Makes every pixel not finished by maxSamples active again, returns their count
+		virtual u_int ResetAll() = 0;
+		// Optional 3x3 filter, then compaction; returns the final active pixel count
+		virtual u_int FilterAndCompact(const bool filter) = 0;
+	};
+
+	// Runs one convergence check with the device backend; returns the final active count.
+	u_int RunDeviceCheck(Film &film, DeviceBackend &backend);
+
 	u_int GetGeneration() const {
 		return currentGeneration.load(std::memory_order_acquire);
 	}
@@ -151,6 +172,12 @@ private:
 	void CalibrateExposure(const Film &film);
 	void RunConvergenceUpdate(Film &film);
 	PassCounts RunConvergencePass(Film &film, const float effectiveThreshold, const bool resetConverged);
+	PassCounts DoConvergencePass(Film &film, const float effectiveThreshold, const bool resetConverged);
+	bool ComputeAverageLuminance(float &avgY);
+
+	// Set only during RunDeviceCheck()
+	DeviceBackend *deviceBackend;
+	u_int deviceFinalActiveCount;
 	void FilterX();
 	void FilterY();
 

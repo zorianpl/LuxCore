@@ -655,7 +655,8 @@ __kernel void Adaptive_Clear(
 		const uint subRegionPixelCount,
 		__global uint *adaptiveStateBuff,
 		__global float *adaptiveAuxBuff,
-		__global uint *adaptiveClassACountBuff) {
+		__global uint *adaptiveClassACountBuff,
+		__global uchar *adaptiveCappedBuff) {
 	const size_t gid = get_global_id(0);
 	if (gid == 0)
 		adaptiveStateBuff[ADAPTIVE_STATE_SAMPLES_SINCE_CHECK] = 0u;
@@ -668,6 +669,290 @@ __kernel void Adaptive_Clear(
 	adaptiveAuxBuff[base + 2u] = 0.f;
 	adaptiveAuxBuff[base + 3u] = 0.f;
 	adaptiveClassACountBuff[gid] = 0u;
+	adaptiveCappedBuff[gid] = 0;
+}
+
+//------------------------------------------------------------------------------
+// GPU step G3: convergence check, 3x3 neighbor filter and active pixel list
+// compaction on the device (mirrors CyclesAdaptiveSampling::RunConvergencePass(),
+// FilterX()/FilterY() and the Morton compaction of the host path).
+//
+// adaptiveCappedBuff: 0 = normal, 1 = paused at the sample cap L,
+//                     2 = finished by the hard maxSamples limit.
+// adaptiveCountersBuff: [0] active, [1] unconverged, [2] capped, [3] saturated,
+//                       [4] compacted count, [5] exposure valid count,
+//                       [6] exposure Y sum (float bits).
+//------------------------------------------------------------------------------
+
+#define ADAPTIVE_CNT_ACTIVE 0
+#define ADAPTIVE_CNT_UNCONVERGED 1
+#define ADAPTIVE_CNT_CAPPED 2
+#define ADAPTIVE_CNT_SATURATED 3
+#define ADAPTIVE_CNT_COMPACT 4
+#define ADAPTIVE_CNT_EXP_VALID 5
+#define ADAPTIVE_CNT_EXP_SUM 6
+
+// Linear thread index (independent of the LUXCORE_SORT get_global_id() redirection)
+#if defined(LUXRAYS_CUDA_DEVICE)
+#define ADAPTIVE_GID ((uint)(blockIdx.x * blockDim.x + threadIdx.x))
+#else
+#define ADAPTIVE_GID ((uint)get_global_id(0))
+#endif
+
+// Adds the number of threads with flag set to *counter. Every thread of the
+// kernel must reach it (no early return before it).
+OPENCL_FORCE_INLINE void Adaptive_CountAdd(__global uint *counter, const bool flag) {
+#if defined(LUXRAYS_CUDA_DEVICE)
+	const uint am = __activemask();
+	const uint m = __ballot_sync(am, flag);
+	const uint lane = threadIdx.x & 31u;
+	if ((lane == (uint)(__ffs(am) - 1)) && m)
+		atomicAdd(counter, (uint)__popc(m));
+#else
+	if (flag)
+		atomic_inc(counter);
+#endif
+}
+
+#define ADAPTIVE_FILM_PARAM_DECL \
+		const uint subRegionWidth, const uint subRegionHeight, \
+		const uint filmWidth, const uint filmSubRegion0, const uint filmSubRegion2, \
+		__global const float *g0, __global const float *g1, __global const float *g2, __global const float *g3, \
+		__global const float *g4, __global const float *g5, __global const float *g6, __global const float *g7
+
+// Sum of all radiance groups (unfiltered on the GPU: the weight .w is the sample count)
+OPENCL_FORCE_INLINE float3 Adaptive_GetRadianceSum(const uint filmIdx, float *n,
+		__global const float *g0, __global const float *g1, __global const float *g2, __global const float *g3,
+		__global const float *g4, __global const float *g5, __global const float *g6, __global const float *g7) {
+	const size_t b = (size_t)filmIdx * 4u;
+	float r = 0.f, g = 0.f, bl = 0.f;
+	*n = g0 ? g0[b + 3u] : 0.f;
+#define ADAPTIVE_ADD_GROUP(G) if (G) { r += G[b + 0u]; g += G[b + 1u]; bl += G[b + 2u]; }
+	ADAPTIVE_ADD_GROUP(g0)
+	ADAPTIVE_ADD_GROUP(g1)
+	ADAPTIVE_ADD_GROUP(g2)
+	ADAPTIVE_ADD_GROUP(g3)
+	ADAPTIVE_ADD_GROUP(g4)
+	ADAPTIVE_ADD_GROUP(g5)
+	ADAPTIVE_ADD_GROUP(g6)
+	ADAPTIVE_ADD_GROUP(g7)
+#undef ADAPTIVE_ADD_GROUP
+	return MAKE_FLOAT3(r, g, bl);
+}
+
+// Average luminance of the unfiltered radiance for the exposure calibration
+// (same as the host CalibrateExposure() from fullBuf). Run once.
+__kernel void Adaptive_ExposureSum(
+		ADAPTIVE_FILM_PARAM_DECL,
+		__global uint *adaptiveCountersBuff) {
+	const uint gid = ADAPTIVE_GID;
+	const uint count = subRegionWidth * subRegionHeight;
+
+	float y = 0.f;
+	bool valid = false;
+	if (gid < count) {
+		const uint sx = gid % subRegionWidth;
+		const uint sy = gid / subRegionWidth;
+		const uint filmIdx = (filmSubRegion0 + sx) + (filmSubRegion2 + sy) * filmWidth;
+		float n;
+		const float3 sum = Adaptive_GetRadianceSum(filmIdx, &n, g0, g1, g2, g3, g4, g5, g6, g7);
+		if (n > 0.f) {
+			const float invN = 1.f / n;
+			const float v = Spectrum_Y(MAKE_FLOAT3(sum.x * invN, sum.y * invN, sum.z * invN));
+			if (!isnan(v) && !isinf(v) && (v > 0.f)) {
+				y = v;
+				valid = true;
+			}
+		}
+	}
+
+	Adaptive_CountAdd(&adaptiveCountersBuff[ADAPTIVE_CNT_EXP_VALID], valid);
+#if defined(LUXRAYS_CUDA_DEVICE)
+	const uint am = __activemask();
+	if (am == 0xffffffffu) {
+		for (int offset = 16; offset > 0; offset >>= 1)
+			y += __shfl_down_sync(0xffffffffu, y, offset);
+		if (((threadIdx.x & 31u) == 0u) && (y > 0.f))
+			AtomicAdd((__global float *)&adaptiveCountersBuff[ADAPTIVE_CNT_EXP_SUM], y);
+	} else if (valid)
+		AtomicAdd((__global float *)&adaptiveCountersBuff[ADAPTIVE_CNT_EXP_SUM], y);
+#else
+	if (valid)
+		AtomicAdd((__global float *)&adaptiveCountersBuff[ADAPTIVE_CNT_EXP_SUM], y);
+#endif
+}
+
+// Per pixel convergence test, based on Blender Cycles (Apache-2.0),
+// intern/cycles/kernel/film/adaptive_sampling.h. Writes the persistent converged
+// flag (aux.w), the capped state and the active mask (input of the filter).
+__kernel void Adaptive_ConvergenceCheck(
+		ADAPTIVE_FILM_PARAM_DECL,
+		__global float *adaptiveAuxBuff,
+		__global const uint *adaptiveClassACountBuff,
+		__global uchar *adaptiveCappedBuff,
+		__global uchar *adaptiveMaskBuff,
+		__global uint *adaptiveCountersBuff,
+		const float effectiveThreshold,
+		const float exposureScale,
+		const uint minSamples,
+		const uint sampleCap,
+		const uint maxSamples,
+		const uint resetConverged) {
+	const uint gid = ADAPTIVE_GID;
+	const uint count = subRegionWidth * subRegionHeight;
+
+	bool isActive = false;
+	bool isUnconverged = false;
+	bool isCapped = false;
+	bool isSaturated = false;
+
+	if (gid < count) {
+		const size_t base = (size_t)gid * 4u;
+		const uint sx = gid % subRegionWidth;
+		const uint sy = gid / subRegionWidth;
+		const uint filmIdx = (filmSubRegion0 + sx) + (filmSubRegion2 + sy) * filmWidth;
+
+		float n;
+		const float3 sum = Adaptive_GetRadianceSum(filmIdx, &n, g0, g1, g2, g3, g4, g5, g6, g7);
+
+		if ((maxSamples > 0u) && (n >= (float)maxSamples)) {
+			// Hard per-pixel sample limit: permanently done
+			adaptiveAuxBuff[base + 3u] = 1.f;
+			adaptiveCappedBuff[gid] = 2;
+			isSaturated = true;
+		} else if (!resetConverged && (adaptiveAuxBuff[base + 3u] != 0.f)) {
+			adaptiveCappedBuff[gid] = 0;
+		} else {
+			const uint nA = adaptiveClassACountBuff[gid];
+			bool converged = false;
+			if ((n >= (float)minSamples) && (nA > 0u) && ((float)nA < n)) {
+				const float invN = 1.f / n;
+				const float invNA = 1.f / (float)nA;
+				const float meanR = sum.x * invN;
+				const float meanG = sum.y * invN;
+				const float meanB = sum.z * invN;
+				const float auxMeanR = adaptiveAuxBuff[base + 0u] * invNA;
+				const float auxMeanG = adaptiveAuxBuff[base + 1u] * invNA;
+				const float auxMeanB = adaptiveAuxBuff[base + 2u] * invNA;
+
+				const float errorDiff = (fabs(meanR - auxMeanR) +
+						fabs(meanG - auxMeanG) +
+						fabs(meanB - auxMeanB)) * exposureScale;
+				const float intensity = (meanR + meanG + meanB) * exposureScale;
+				const float errorNorm = (intensity < 1.f) ? sqrt(fmax(0.f, intensity)) : intensity;
+				const float error = errorDiff / (0.0001f + errorNorm);
+
+				converged = !isnan(error) && !isinf(error) && (error < effectiveThreshold);
+			}
+
+			adaptiveAuxBuff[base + 3u] = converged ? 1.f : 0.f;
+			if (converged)
+				adaptiveCappedBuff[gid] = 0;
+			else {
+				isUnconverged = true;
+				isCapped = (sampleCap > 0u) && (n >= (float)sampleCap);
+				isActive = !isCapped;
+				adaptiveCappedBuff[gid] = isCapped ? 1 : 0;
+			}
+		}
+
+		adaptiveMaskBuff[gid] = isActive ? 1 : 0;
+	}
+
+	Adaptive_CountAdd(&adaptiveCountersBuff[ADAPTIVE_CNT_ACTIVE], isActive);
+	Adaptive_CountAdd(&adaptiveCountersBuff[ADAPTIVE_CNT_UNCONVERGED], isUnconverged);
+	Adaptive_CountAdd(&adaptiveCountersBuff[ADAPTIVE_CNT_CAPPED], isCapped);
+	Adaptive_CountAdd(&adaptiveCountersBuff[ADAPTIVE_CNT_SATURATED], isSaturated);
+}
+
+// Degenerate (zero variance) scenes in progressive mode: every pixel not finished
+// by the hard limit becomes active again.
+__kernel void Adaptive_ResetAll(
+		const uint count,
+		__global float *adaptiveAuxBuff,
+		__global uchar *adaptiveCappedBuff,
+		__global uchar *adaptiveMaskBuff,
+		__global uint *adaptiveCountersBuff) {
+	const uint gid = ADAPTIVE_GID;
+	bool isActive = false;
+	if (gid < count) {
+		if (adaptiveCappedBuff[gid] != 2) {
+			adaptiveAuxBuff[(size_t)gid * 4u + 3u] = 0.f;
+			adaptiveCappedBuff[gid] = 0;
+			isActive = true;
+		}
+		adaptiveMaskBuff[gid] = isActive ? 1 : 0;
+	}
+	Adaptive_CountAdd(&adaptiveCountersBuff[ADAPTIVE_CNT_ACTIVE], isActive);
+}
+
+// 1-pixel dilation of the active pixels, identical to the host FilterX() followed
+// by FilterY(): a pixel that is neither capped nor finished by maxSamples becomes
+// active when a row neighbor is active (X pass), then when the pixel above or
+// below is active after the X pass (Y pass).
+OPENCL_FORCE_INLINE bool Adaptive_ActiveAfterX(const uint sx, const uint sy, const uint w,
+		__global const uchar *capped, __global const uchar *mask) {
+	const uint idx = sx + sy * w;
+	if (mask[idx])
+		return true;
+	if (capped[idx] != 0)
+		return false;
+	return ((sx > 0u) && mask[idx - 1u]) || ((sx + 1u < w) && mask[idx + 1u]);
+}
+
+__kernel void Adaptive_Filter(
+		const uint subRegionWidth, const uint subRegionHeight,
+		__global const uchar *adaptiveCappedBuff,
+		__global const uchar *adaptiveMaskBuff,
+		__global uchar *adaptiveMask2Buff) {
+	const uint gid = ADAPTIVE_GID;
+	if (gid >= subRegionWidth * subRegionHeight)
+		return;
+
+	const uint sx = gid % subRegionWidth;
+	const uint sy = gid / subRegionWidth;
+	bool active = Adaptive_ActiveAfterX(sx, sy, subRegionWidth, adaptiveCappedBuff, adaptiveMaskBuff);
+	if (!active && (adaptiveCappedBuff[gid] == 0)) {
+		active = ((sy > 0u) && Adaptive_ActiveAfterX(sx, sy - 1u, subRegionWidth, adaptiveCappedBuff, adaptiveMaskBuff)) ||
+				((sy + 1u < subRegionHeight) && Adaptive_ActiveAfterX(sx, sy + 1u, subRegionWidth, adaptiveCappedBuff, adaptiveMaskBuff));
+	}
+	adaptiveMask2Buff[gid] = active ? 1 : 0;
+}
+
+// Compacts the active pixels in Morton order (the order is kept inside each warp)
+// and clears the converged flag of the pixels reactivated by the filter.
+__kernel void Adaptive_Compact(
+		const uint count,
+		__global const uint *adaptiveMortonOrderBuff,
+		__global const uchar *adaptiveFinalMaskBuff,
+		__global float *adaptiveAuxBuff,
+		__global uint *adaptiveCountersBuff,
+		__global uint *adaptiveActivePixelsBuff) {
+	const uint gid = ADAPTIVE_GID;
+	uint pxIdx = 0u;
+	bool isActive = false;
+	if (gid < count) {
+		pxIdx = adaptiveMortonOrderBuff[gid];
+		isActive = (adaptiveFinalMaskBuff[pxIdx] != 0);
+		if (isActive)
+			adaptiveAuxBuff[(size_t)pxIdx * 4u + 3u] = 0.f;
+	}
+
+#if defined(LUXRAYS_CUDA_DEVICE)
+	const uint am = __activemask();
+	const uint m = __ballot_sync(am, isActive);
+	const uint lane = threadIdx.x & 31u;
+	const int leader = __ffs(am) - 1;
+	uint base = 0u;
+	if ((lane == (uint)leader) && m)
+		base = atomicAdd(&adaptiveCountersBuff[ADAPTIVE_CNT_COMPACT], (uint)__popc(m));
+	base = __shfl_sync(am, base, leader);
+	if (isActive)
+		adaptiveActivePixelsBuff[base + (uint)__popc(m & ((1u << lane) - 1u))] = pxIdx;
+#else
+	if (isActive)
+		adaptiveActivePixelsBuff[atomic_inc(&adaptiveCountersBuff[ADAPTIVE_CNT_COMPACT])] = pxIdx;
+#endif
 }
 #endif
 // vim: autoindent noexpandtab tabstop=4 shiftwidth=4

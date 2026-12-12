@@ -20,6 +20,7 @@
 
 #include <mutex>
 #include <cstdlib>
+#include <cstring>
 #include <sstream>
 #include <iomanip>
 #include <iostream>
@@ -313,9 +314,25 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 
 	if (renderEngine->IsCyclesAdaptiveGPUEnabled()) {
 		CompileKernel(intersectionDevice, program, &adaptiveClearKernel, &adaptiveClearWorkGroupSize, "Adaptive_Clear");
+		// G3: convergence check on the device
+		CompileKernel(intersectionDevice, program, &adaptiveExposureKernel, &adaptiveExposureWorkGroupSize, "Adaptive_ExposureSum");
+		CompileKernel(intersectionDevice, program, &adaptiveConvergenceKernel, &adaptiveConvergenceWorkGroupSize, "Adaptive_ConvergenceCheck");
+		CompileKernel(intersectionDevice, program, &adaptiveResetAllKernel, &adaptiveResetAllWorkGroupSize, "Adaptive_ResetAll");
+		CompileKernel(intersectionDevice, program, &adaptiveFilterKernel, &adaptiveFilterWorkGroupSize, "Adaptive_Filter");
+		CompileKernel(intersectionDevice, program, &adaptiveCompactKernel, &adaptiveCompactWorkGroupSize, "Adaptive_Compact");
 	} else {
 		delete adaptiveClearKernel;
 		adaptiveClearKernel = nullptr;
+		delete adaptiveExposureKernel;
+		adaptiveExposureKernel = nullptr;
+		delete adaptiveConvergenceKernel;
+		adaptiveConvergenceKernel = nullptr;
+		delete adaptiveResetAllKernel;
+		adaptiveResetAllKernel = nullptr;
+		delete adaptiveFilterKernel;
+		adaptiveFilterKernel = nullptr;
+		delete adaptiveCompactKernel;
+		adaptiveCompactKernel = nullptr;
 	}
 
 	// Init kernel
@@ -592,7 +609,138 @@ void PathOCLBaseOCLRenderThread::SetKernelArgs() {
 		intersectionDevice->SetKernelArg(adaptiveClearKernel, clearArgIndex++, adaptiveStateBuff);
 		intersectionDevice->SetKernelArg(adaptiveClearKernel, clearArgIndex++, adaptiveAuxBuff);
 		intersectionDevice->SetKernelArg(adaptiveClearKernel, clearArgIndex++, adaptiveClassACountBuff);
+		intersectionDevice->SetKernelArg(adaptiveClearKernel, clearArgIndex++, adaptiveCappedBuff);
 	}
+}
+
+//------------------------------------------------------------------------------
+// GPU step G3: convergence check, filter and compaction on the device. Called by
+// the render thread after FinishQueue() (kernels idle); all arguments are set
+// here because the pass parameters change at every call.
+//------------------------------------------------------------------------------
+
+u_int PathOCLBaseOCLRenderThread::AdaptiveG3Range(const size_t wgSize) const {
+	return RoundUp<u_int>(adaptiveSubRegionPixelCount, Max<u_int>(1u, static_cast<u_int>(wgSize)));
+}
+
+u_int PathOCLBaseOCLRenderThread::AdaptiveG3SetFilmArgs(HardwareDeviceKernel *kernel, u_int argIndex) {
+	const Film &film = threadFilms[0]->GetFilm();
+	const u_int *subRegion = film.GetSubRegion();
+	intersectionDevice->SetKernelArg(kernel, argIndex++, adaptiveSubRegionWidth);
+	intersectionDevice->SetKernelArg(kernel, argIndex++, adaptiveSubRegionHeight);
+	intersectionDevice->SetKernelArg(kernel, argIndex++, film.GetWidth());
+	intersectionDevice->SetKernelArg(kernel, argIndex++, subRegion[0]);
+	intersectionDevice->SetKernelArg(kernel, argIndex++, subRegion[2]);
+	const std::vector<HardwareDeviceBuffer *> &groups = threadFilms[0]->channel_RADIANCE_PER_PIXEL_NORMALIZEDs_Buff;
+	for (u_int i = 0; i < 8u; ++i) {
+		if (i < groups.size())
+			intersectionDevice->SetKernelArg(kernel, argIndex++, groups[i]);
+		else
+			intersectionDevice->SetKernelArg(kernel, argIndex++, nullptr);
+	}
+	return argIndex;
+}
+
+void PathOCLBaseOCLRenderThread::AdaptiveG3ClearCounters() {
+	static const u_int zero[8] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+	intersectionDevice->EnqueueWriteBuffer(adaptiveCountersBuff, CL_TRUE, sizeof(u_int) * 8u, zero);
+}
+
+bool PathOCLBaseOCLRenderThread::AdaptiveG3AvgY(float &avgY) {
+	AdaptiveG3ClearCounters();
+
+	u_int argIndex = AdaptiveG3SetFilmArgs(adaptiveExposureKernel, 0);
+	intersectionDevice->SetKernelArg(adaptiveExposureKernel, argIndex++, adaptiveCountersBuff);
+	intersectionDevice->EnqueueKernel(adaptiveExposureKernel,
+			HardwareDeviceRange(AdaptiveG3Range(adaptiveExposureWorkGroupSize)),
+			HardwareDeviceRange(Max<size_t>(1, adaptiveExposureWorkGroupSize)));
+
+	u_int counters[8];
+	intersectionDevice->EnqueueReadBuffer(adaptiveCountersBuff, CL_TRUE, sizeof(u_int) * 8u, counters);
+	float sumY;
+	memcpy(&sumY, &counters[6], sizeof(float));
+	const u_int validCount = counters[5];
+
+	avgY = (validCount > 0u) ? (sumY / static_cast<float>(validCount)) : 0.f;
+	return (validCount > 0u);
+}
+
+void PathOCLBaseOCLRenderThread::AdaptiveG3Pass(const float effectiveThreshold, const bool resetConverged,
+		const u_int sampleCap, const u_int maxSamples, const float exposureScale,
+		const u_int minSamples, u_int counters[4]) {
+	AdaptiveG3ClearCounters();
+
+	u_int argIndex = AdaptiveG3SetFilmArgs(adaptiveConvergenceKernel, 0);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, adaptiveAuxBuff);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, adaptiveClassACountBuff);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, adaptiveCappedBuff);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, adaptiveMaskBuff);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, adaptiveCountersBuff);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, effectiveThreshold);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, exposureScale);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, minSamples);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, sampleCap);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, maxSamples);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, resetConverged ? 1u : 0u);
+	intersectionDevice->EnqueueKernel(adaptiveConvergenceKernel,
+			HardwareDeviceRange(AdaptiveG3Range(adaptiveConvergenceWorkGroupSize)),
+			HardwareDeviceRange(Max<size_t>(1, adaptiveConvergenceWorkGroupSize)));
+
+	u_int all[8];
+	intersectionDevice->EnqueueReadBuffer(adaptiveCountersBuff, CL_TRUE, sizeof(u_int) * 8u, all);
+	for (u_int i = 0; i < 4u; ++i)
+		counters[i] = all[i];
+}
+
+u_int PathOCLBaseOCLRenderThread::AdaptiveG3ResetAll() {
+	AdaptiveG3ClearCounters();
+
+	u_int argIndex = 0;
+	intersectionDevice->SetKernelArg(adaptiveResetAllKernel, argIndex++, adaptiveSubRegionPixelCount);
+	intersectionDevice->SetKernelArg(adaptiveResetAllKernel, argIndex++, adaptiveAuxBuff);
+	intersectionDevice->SetKernelArg(adaptiveResetAllKernel, argIndex++, adaptiveCappedBuff);
+	intersectionDevice->SetKernelArg(adaptiveResetAllKernel, argIndex++, adaptiveMaskBuff);
+	intersectionDevice->SetKernelArg(adaptiveResetAllKernel, argIndex++, adaptiveCountersBuff);
+	intersectionDevice->EnqueueKernel(adaptiveResetAllKernel,
+			HardwareDeviceRange(AdaptiveG3Range(adaptiveResetAllWorkGroupSize)),
+			HardwareDeviceRange(Max<size_t>(1, adaptiveResetAllWorkGroupSize)));
+
+	u_int all[8];
+	intersectionDevice->EnqueueReadBuffer(adaptiveCountersBuff, CL_TRUE, sizeof(u_int) * 8u, all);
+	return all[0];
+}
+
+u_int PathOCLBaseOCLRenderThread::AdaptiveG3FilterAndCompact(const bool filter) {
+	AdaptiveG3ClearCounters();
+
+	HardwareDeviceBuffer *finalMask = adaptiveMaskBuff;
+	if (filter) {
+		u_int argIndex = 0;
+		intersectionDevice->SetKernelArg(adaptiveFilterKernel, argIndex++, adaptiveSubRegionWidth);
+		intersectionDevice->SetKernelArg(adaptiveFilterKernel, argIndex++, adaptiveSubRegionHeight);
+		intersectionDevice->SetKernelArg(adaptiveFilterKernel, argIndex++, adaptiveCappedBuff);
+		intersectionDevice->SetKernelArg(adaptiveFilterKernel, argIndex++, adaptiveMaskBuff);
+		intersectionDevice->SetKernelArg(adaptiveFilterKernel, argIndex++, adaptiveMask2Buff);
+		intersectionDevice->EnqueueKernel(adaptiveFilterKernel,
+				HardwareDeviceRange(AdaptiveG3Range(adaptiveFilterWorkGroupSize)),
+				HardwareDeviceRange(Max<size_t>(1, adaptiveFilterWorkGroupSize)));
+		finalMask = adaptiveMask2Buff;
+	}
+
+	u_int argIndex = 0;
+	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, adaptiveSubRegionPixelCount);
+	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, adaptiveMortonOrderBuff);
+	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, finalMask);
+	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, adaptiveAuxBuff);
+	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, adaptiveCountersBuff);
+	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, adaptiveActivePixelsBuff);
+	intersectionDevice->EnqueueKernel(adaptiveCompactKernel,
+			HardwareDeviceRange(AdaptiveG3Range(adaptiveCompactWorkGroupSize)),
+			HardwareDeviceRange(Max<size_t>(1, adaptiveCompactWorkGroupSize)));
+
+	u_int all[8];
+	intersectionDevice->EnqueueReadBuffer(adaptiveCountersBuff, CL_TRUE, sizeof(u_int) * 8u, all);
+	return all[4];
 }
 
 // LUXCORE_SORT=auto: parse the candidate list ("0,53,63") and the optional timing settings

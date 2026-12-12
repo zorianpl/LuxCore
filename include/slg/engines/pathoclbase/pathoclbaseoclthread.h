@@ -174,6 +174,19 @@ protected:
 	void InitAdaptiveBuffers();
 	void ClearAdaptiveBuffers();
 
+	// GPU step G3: convergence check on the device (results: counters[0..3] =
+	// active, unconverged, capped, saturated)
+	bool IsAdaptiveG3Available() const { return adaptiveConvergenceKernel != nullptr; }
+	void AdaptiveG3Pass(const float effectiveThreshold, const bool resetConverged,
+			const u_int sampleCap, const u_int maxSamples, const float exposureScale,
+			const u_int minSamples, u_int counters[4]);
+	bool AdaptiveG3AvgY(float &avgY);
+	u_int AdaptiveG3ResetAll();
+	u_int AdaptiveG3FilterAndCompact(const bool filter);
+	u_int AdaptiveG3SetFilmArgs(luxrays::HardwareDeviceKernel *kernel, u_int argIndex);
+	void AdaptiveG3ClearCounters();
+	u_int AdaptiveG3Range(const size_t wgSize) const;
+
 	void SetInitKernelArgs(const u_int filmIndex);
 	void SetAdvancePathsKernelArgs(luxrays::HardwareDeviceKernel *advancePathsKernel, const u_int filmIndex);
 	void SetAllAdvancePathsKernelArgs(const u_int filmIndex);
@@ -267,6 +280,13 @@ protected:
 	luxrays::HardwareDeviceBuffer *adaptiveStateBuff;
 	luxrays::HardwareDeviceBuffer *adaptiveAuxBuff;
 	luxrays::HardwareDeviceBuffer *adaptiveClassACountBuff;
+	// G3 (convergence check on the device)
+	luxrays::HardwareDeviceBuffer *adaptiveCappedBuff;
+	luxrays::HardwareDeviceBuffer *adaptiveMaskBuff;
+	luxrays::HardwareDeviceBuffer *adaptiveMask2Buff;
+	luxrays::HardwareDeviceBuffer *adaptiveMortonOrderBuff;
+	luxrays::HardwareDeviceBuffer *adaptiveCountersBuff;
+	u_int adaptiveSubRegionWidth, adaptiveSubRegionHeight;
 	u_int adaptiveSubRegionPixelCount;
 	u_int adaptiveGeneration;
 
@@ -322,6 +342,16 @@ protected:
 	size_t advancePathsWorkGroupSize;
 	luxrays::HardwareDeviceKernel *adaptiveClearKernel;
 	size_t adaptiveClearWorkGroupSize;
+	luxrays::HardwareDeviceKernel *adaptiveExposureKernel;
+	size_t adaptiveExposureWorkGroupSize;
+	luxrays::HardwareDeviceKernel *adaptiveConvergenceKernel;
+	size_t adaptiveConvergenceWorkGroupSize;
+	luxrays::HardwareDeviceKernel *adaptiveResetAllKernel;
+	size_t adaptiveResetAllWorkGroupSize;
+	luxrays::HardwareDeviceKernel *adaptiveFilterKernel;
+	size_t adaptiveFilterWorkGroupSize;
+	luxrays::HardwareDeviceKernel *adaptiveCompactKernel;
+	size_t adaptiveCompactWorkGroupSize;
 
 	slg::ocl::pathoclbase::GPUTaskStats *gpuTaskStats;
 

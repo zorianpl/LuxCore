@@ -20,6 +20,9 @@
 
 #include <mutex>
 #include <chrono>
+#include <cstdlib>
+#include <functional>
+#include <iomanip>
 #include <boost/lexical_cast.hpp>
 
 #include "luxrays/core/geometry/transform.h"
@@ -81,6 +84,26 @@ static void PGICUpdateCallBack(CompiledScene *compiledScene) {
 	compiledScene->RecompilePhotonGI();
 }
 
+// GPU step G3: forwards the convergence check work to the device kernels
+namespace {
+class G3DeviceBackend : public CyclesAdaptiveSampling::DeviceBackend {
+public:
+	void Pass(const float effectiveThreshold, const bool resetConverged,
+			const u_int sampleCap, const u_int maxSamples, const float exposureScale,
+			const u_int minSamples, u_int counts[4]) override {
+		pass(effectiveThreshold, resetConverged, sampleCap, maxSamples, exposureScale, minSamples, counts);
+	}
+	bool AverageLuminance(float &y) override { return avgY(y); }
+	u_int ResetAll() override { return resetAll(); }
+	u_int FilterAndCompact(const bool filter) override { return filterAndCompact(filter); }
+
+	std::function<void(const float, const bool, const u_int, const u_int, const float, const u_int, u_int *)> pass;
+	std::function<bool(float &)> avgY;
+	std::function<u_int()> resetAll;
+	std::function<u_int(const bool)> filterAndCompact;
+};
+}
+
 void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 	//SLG_LOG("[PathOCLRenderThread::" << threadIndex << "] Rendering thread started");
 
@@ -136,11 +159,45 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 	double cyclesCheckInterval = 0.5;
 	std::vector<float> cyclesAux;
 	std::vector<u_int> cyclesClassA;
+	// GPU step G3: convergence check on the device (LUXCORE_ADAPTIVE_GPU_HOST_CHECK=1 or
+	// LUXCORE_ADAPTIVE_WINDOW>0 keep the G2 host check)
+	bool cyclesG3 = false;
+	double cyclesMinInterval = 0.5;
+	G3DeviceBackend cyclesG3Backend;
 	if (engine->IsCyclesAdaptiveGPUEnabled()) {
 		cyclesAdaptive = engine->GetFilm().GetOrCreateCyclesAdaptive(
 				Max(1u, engine->oclSampler->sobol.tileSize));
-		cyclesAux.resize(static_cast<size_t>(adaptiveSubRegionPixelCount) * 4u);
-		cyclesClassA.resize(adaptiveSubRegionPixelCount);
+
+		const char *hostCheck = std::getenv("LUXCORE_ADAPTIVE_GPU_HOST_CHECK");
+		const char *window = std::getenv("LUXCORE_ADAPTIVE_WINDOW");
+		cyclesG3 = IsAdaptiveG3Available() &&
+				!(hostCheck && (std::atoi(hostCheck) != 0)) &&
+				!(window && (std::atoi(window) > 0));
+		if (const char *s = std::getenv("LUXCORE_ADAPTIVE_GPU_MIN_INTERVAL")) {
+			const double v = std::atof(s);
+			if (v >= 0.0)
+				cyclesMinInterval = v;
+		}
+
+		if (cyclesG3) {
+			cyclesG3Backend.pass = [this](const float effectiveThreshold, const bool resetConverged,
+					const u_int sampleCap, const u_int maxSamples, const float exposureScale,
+					const u_int minSamples, u_int counts[4]) {
+				AdaptiveG3Pass(effectiveThreshold, resetConverged, sampleCap, maxSamples,
+						exposureScale, minSamples, counts);
+			};
+			cyclesG3Backend.avgY = [this](float &avgY) { return AdaptiveG3AvgY(avgY); };
+			cyclesG3Backend.resetAll = [this]() { return AdaptiveG3ResetAll(); };
+			cyclesG3Backend.filterAndCompact = [this](const bool filter) { return AdaptiveG3FilterAndCompact(filter); };
+		} else {
+			cyclesAux.resize(static_cast<size_t>(adaptiveSubRegionPixelCount) * 4u);
+			cyclesClassA.resize(adaptiveSubRegionPixelCount);
+		}
+
+		const std::string msg = std::string("[CyclesAdaptive] GPU convergence check: ") +
+				(cyclesG3 ? "device (G3)" : "host (G2)") + ", min interval " + ToString(cyclesMinInterval) + " s";
+		SLG_LOG(msg);
+		std::cerr << msg << std::endl;
 	}
 
 	while (!stop_token.stop_requested()) {
@@ -245,7 +302,29 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 					((cyclesAdaptive->GetMaxSamples() > 0u) || (cyclesAdaptive->GetStopTailFrac() > 0.f)) &&
 					(state[0] < taskCount);
 			const double now = WallClockTime();
-			if (cyclesAdaptive->IsExternalCheckDue(cyclesTotalSamples) &&
+			if (cyclesG3) {
+				// G3: the check runs on the device; it waits while LUXCORE_SORT=auto times the masks
+				if (!sortAuto && cyclesAdaptive->IsExternalCheckDue(cyclesTotalSamples) &&
+						(stopFastCheck || (now - cyclesLastCheckTime >= cyclesCheckInterval))) {
+					u_int activeCount;
+					{
+						std::unique_lock<std::mutex> lock(*(engine->filmMutex));
+						activeCount = cyclesAdaptive->RunDeviceCheck(engine->GetFilm(), cyclesG3Backend);
+					}
+
+					++adaptiveGeneration;
+					const u_int newState[4] = { activeCount, adaptiveGeneration, 0u, 0u };
+					intersectionDevice->EnqueueWriteBuffer(adaptiveStateBuff, CL_TRUE, sizeof(u_int) * 4u, newState);
+
+					cyclesLastCheckTime = WallClockTime();
+					const double checkTime = cyclesLastCheckTime - now;
+					cyclesCheckInterval = Max(cyclesMinInterval, 20.0 * checkTime);
+					std::cerr << "[CyclesAdaptive] GPU check time: " << std::fixed << std::setprecision(2) <<
+							(checkTime * 1000.0) << "ms, next check in >= " <<
+							int(cyclesCheckInterval * 1000.0) << "ms, active=" << activeCount << std::endl;
+					std::cerr.unsetf(std::ios_base::floatfield);
+				}
+			} else if (cyclesAdaptive->IsExternalCheckDue(cyclesTotalSamples) &&
 					(stopFastCheck || (now - cyclesLastCheckTime >= cyclesCheckInterval))) {
 				const double timeCheckStart = now;
 
