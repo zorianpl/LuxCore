@@ -57,6 +57,17 @@ namespace {
 
 constexpr u_int kMaxSampleCap = (1u << 29);
 
+float ReadCapFracFromEnv() {
+	float capFrac = 0.05f;
+	if (const char *s = std::getenv("LUXCORE_ADAPTIVE_CAP_FRAC")) {
+		char *endPtr = nullptr;
+		const float val = std::strtof(s, &endPtr);
+		if ((endPtr != s) && std::isfinite(val) && (val >= 0.f) && (val <= 1.f))
+			capFrac = val;
+	}
+	return capFrac;
+}
+
 string ToLowerTrim(const char *raw) {
 	if (!raw)
 		return "";
@@ -272,6 +283,7 @@ void CyclesAdaptiveSampling::Reset(const Film &film, const u_int tileSize) {
 	if (film.HasChannel(Film::NOISE) && film.channel_NOISE)
 		film.channel_NOISE->Clear(std::numeric_limits<float>::infinity());
 
+	const float capFrac = ReadCapFracFromEnv();
 	const string msg = "[CyclesAdaptive] Enabled on CPU (subRegion=" +
 			ToString(subRegionWidth) + "x" + ToString(subRegionHeight) +
 			", threshold=" + ToString(config.threshold) +
@@ -281,6 +293,7 @@ void CyclesAdaptiveSampling::Reset(const Film &film, const u_int tileSize) {
 			", filter=" + ToString(config.filterEnable ? 1 : 0) +
 			", progressive=" + ToString(config.progressive ? 1 : 0) +
 			", cap=" + (config.capEnable ? ToString(currentSampleCap) : string("off")) +
+			", capFrac=" + ToString(capFrac) +
 			", exposure=" + (exposureCalibrated ? ToString(exposureScale) : string("auto")) + ")";
 	SLG_LOG(msg);
 	std::cerr << msg << std::endl;
@@ -569,20 +582,31 @@ void CyclesAdaptiveSampling::RunConvergenceUpdate(Film &film) {
 	if (config.progressive) {
 		// Progressive mode (for equal-time benchmarks):
 		// When active list drops below 0.5%:
-		//   1. If capped pixels exist (and L < kMaxSampleCap), only double L and re-evaluate
-		//      with resetConverged=false (keeping currentThreshold unchanged) so converged
-		//      easy pixels stay paused while capped difficult pixels resume.
-		//   2. Only when cappedCount == 0 (nearly all pixels truly converged at currentThreshold),
-		//      halve currentThreshold with resetConverged=true.
+		//   1. If capped pixels exceed capFrac of the subRegion (large difficult area, not
+		//      just isolated fireflies) and L < kMaxSampleCap: only double L with
+		//      resetConverged=false (keep currentThreshold unchanged).
+		//   2. Otherwise, if currentThreshold > 1e-5: only halve currentThreshold with
+		//      resetConverged=true; pixels with N >= L remain paused at the cap so fireflies
+		//      wait until enough of the image catches up to L (> capFrac).
+		//   3. Fallback: if currentThreshold <= 1e-5 and capped pixels remain (L < kMaxSampleCap),
+		//      double L with resetConverged=false so rendering cannot stall.
+		const float capFrac = ReadCapFracFromEnv();
+		const double capFracPixels = static_cast<double>(capFrac) * static_cast<double>(subRegionPixelCount);
 		int advances = 0;
 		while ((counts.activeCount < minActiveThreshold) && (advances < 12)) {
-			if (config.capEnable && (counts.cappedCount > 0u) &&
-					(currentSampleCap > 0u) && (currentSampleCap < kMaxSampleCap)) {
+			const bool canRaiseCap = config.capEnable && (counts.cappedCount > 0u) &&
+					(currentSampleCap > 0u) && (currentSampleCap < kMaxSampleCap);
+			const bool manyCapped = canRaiseCap &&
+					(static_cast<double>(counts.cappedCount) > capFracPixels);
+			if (manyCapped) {
 				currentSampleCap *= 2u;
 				counts = RunConvergencePass(film, currentThreshold * 5.f, false);
-			} else if ((counts.cappedCount == 0u) && (currentThreshold > 1e-5f)) {
+			} else if (currentThreshold > 1e-5f) {
 				currentThreshold *= 0.5f;
 				counts = RunConvergencePass(film, currentThreshold * 5.f, true);
+			} else if (canRaiseCap) {
+				currentSampleCap *= 2u;
+				counts = RunConvergencePass(film, currentThreshold * 5.f, false);
 			} else {
 				break;
 			}
