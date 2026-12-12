@@ -97,6 +97,9 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 		HardwareDeviceRange(RoundUp<u_int>(filmPixelCount, filmClearWorkGroupSize)),
 		HardwareDeviceRange(filmClearWorkGroupSize));
 
+	if (engine->IsCyclesAdaptiveGPUEnabled())
+		ClearAdaptiveBuffers();
+
 	// Initialize random number generator seeds
 	intersectionDevice->EnqueueKernel(initSeedKernel,
 			HardwareDeviceRange(engine->taskCount), HardwareDeviceRange(initWorkGroupSize));

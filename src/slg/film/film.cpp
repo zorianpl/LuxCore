@@ -346,6 +346,14 @@ CyclesAdaptiveSampling *Film::GetOrCreateCyclesAdaptive(const u_int tileSize) {
 	return cyclesAdaptive.get();
 }
 
+void Film::DisableNoiseEstimation() {
+	std::lock_guard<std::mutex> lock(cyclesAdaptiveMutex);
+	if (noiseEstimation) {
+		delete noiseEstimation;
+		noiseEstimation = nullptr;
+	}
+}
+
 void Film::SetSampleCount(const double totalSampleCount,
 		const double RADIANCE_PER_PIXEL_NORMALIZED_count,
 		const double RADIANCE_PER_SCREEN_NORMALIZED_count) {

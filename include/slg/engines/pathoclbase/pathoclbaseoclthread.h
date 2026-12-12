@@ -171,6 +171,8 @@ protected:
 	void InitSamplesBuffer();
 	void InitSampleDataBuffer();
 	void InitSampleResultsBuffer();
+	void InitAdaptiveBuffers();
+	void ClearAdaptiveBuffers();
 
 	void SetInitKernelArgs(const u_int filmIndex);
 	void SetAdvancePathsKernelArgs(luxrays::HardwareDeviceKernel *advancePathsKernel, const u_int filmIndex);
@@ -260,6 +262,14 @@ protected:
 	luxrays::HardwareDeviceBuffer *directLightVolInfosBuff;
 	luxrays::HardwareDeviceBuffer *pixelFilterBuff;
 
+	// Cycles-style adaptive sampling GPU buffers (allocated only when cyclesAdaptiveGPUEnabled)
+	luxrays::HardwareDeviceBuffer *adaptiveActivePixelsBuff;
+	luxrays::HardwareDeviceBuffer *adaptiveStateBuff;
+	luxrays::HardwareDeviceBuffer *adaptiveAuxBuff;
+	luxrays::HardwareDeviceBuffer *adaptiveClassACountBuff;
+	u_int adaptiveSubRegionPixelCount;
+	u_int adaptiveGeneration;
+
 	u_int initKernelArgsCount;
 	std::string kernelsParameters;
 
@@ -282,6 +292,8 @@ protected:
 	luxrays::HardwareDeviceKernel *advancePathsKernel_MK_NEXT_SAMPLE;
 	luxrays::HardwareDeviceKernel *advancePathsKernel_MK_GENERATE_CAMERA_RAY;
 	size_t advancePathsWorkGroupSize;
+	luxrays::HardwareDeviceKernel *adaptiveClearKernel;
+	size_t adaptiveClearWorkGroupSize;
 
 	slg::ocl::pathoclbase::GPUTaskStats *gpuTaskStats;
 

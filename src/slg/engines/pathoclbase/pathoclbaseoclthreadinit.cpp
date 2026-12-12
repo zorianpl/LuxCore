@@ -18,6 +18,9 @@
 
 #if !defined(LUXRAYS_DISABLE_OPENCL)
 
+#include <iostream>
+#include <vector>
+
 #include <boost/lexical_cast.hpp>
 #include <boost/algorithm/string/replace.hpp>
 
@@ -32,6 +35,7 @@
 #include "slg/renderconfig.h"
 #include "slg/engines/pathoclbase/pathoclbase.h"
 #include "slg/samplers/sobol.h"
+#include "slg/utils/mortoncurve.h"
 #include "slg/utils/pathinfo.h"
 
 using namespace std;
@@ -521,6 +525,79 @@ void PathOCLBaseOCLRenderThread::InitSampleDataBuffer() {
 	intersectionDevice->AllocBufferRW(&sampleDataBuff, nullptr, uDataSize * taskCount, "SampleData");
 }
 
+void PathOCLBaseOCLRenderThread::InitAdaptiveBuffers() {
+	if (!renderEngine->IsCyclesAdaptiveGPUEnabled()) {
+		intersectionDevice->FreeBuffer(&adaptiveActivePixelsBuff);
+		intersectionDevice->FreeBuffer(&adaptiveStateBuff);
+		intersectionDevice->FreeBuffer(&adaptiveAuxBuff);
+		intersectionDevice->FreeBuffer(&adaptiveClassACountBuff);
+		adaptiveSubRegionPixelCount = 0u;
+		return;
+	}
+
+	const u_int *subRegion = renderEngine->GetFilm().GetSubRegion();
+	const u_int subW = subRegion[1] - subRegion[0] + 1u;
+	const u_int subH = subRegion[3] - subRegion[2] + 1u;
+	const u_int filmRegionPixelCount = subW * subH;
+	const u_int tileSize = Max(1u, renderEngine->oclSampler->sobol.tileSize);
+
+	// Initialize active pixel list with all subRegion pixels in Morton tile order
+	const u_int tileWidthCount = (subW + tileSize - 1u) / tileSize;
+	const u_int tileHeightCount = (subH + tileSize - 1u) / tileSize;
+	const u_int tilePixelCount = tileSize * tileSize;
+
+	std::vector<u_int> mortonOrder;
+	mortonOrder.reserve(filmRegionPixelCount);
+	for (u_int ty = 0; ty < tileHeightCount; ++ty) {
+		for (u_int tx = 0; tx < tileWidthCount; ++tx) {
+			for (u_int m = 0; m < tilePixelCount; ++m) {
+				const u_int sx = tx * tileSize + DecodeMorton2X(m);
+				const u_int sy = ty * tileSize + DecodeMorton2Y(m);
+				if ((sx < subW) && (sy < subH))
+					mortonOrder.push_back(sx + sy * subW);
+			}
+		}
+	}
+
+	intersectionDevice->AllocBufferRW(&adaptiveActivePixelsBuff, nullptr,
+			sizeof(u_int) * filmRegionPixelCount, "CyclesAdaptive ActivePixels");
+	intersectionDevice->EnqueueWriteBuffer(adaptiveActivePixelsBuff, CL_TRUE,
+			sizeof(u_int) * filmRegionPixelCount, mortonOrder.data());
+
+	++adaptiveGeneration;
+	const u_int initState[4] = { filmRegionPixelCount, adaptiveGeneration, 0u, 0u };
+	intersectionDevice->AllocBufferRW(&adaptiveStateBuff, nullptr,
+			sizeof(u_int) * 4u, "CyclesAdaptive State");
+	intersectionDevice->EnqueueWriteBuffer(adaptiveStateBuff, CL_TRUE,
+			sizeof(u_int) * 4u, initState);
+
+	intersectionDevice->AllocBufferRW(&adaptiveAuxBuff, nullptr,
+			sizeof(float) * 4u * filmRegionPixelCount, "CyclesAdaptive Aux");
+	intersectionDevice->AllocBufferRW(&adaptiveClassACountBuff, nullptr,
+			sizeof(u_int) * filmRegionPixelCount, "CyclesAdaptive ClassACount");
+
+	adaptiveSubRegionPixelCount = filmRegionPixelCount;
+
+	const string msg = "[CyclesAdaptive] Enabled on GPU (subRegion=" +
+			ToString(subW) + "x" + ToString(subH) +
+			", activePixels=" + ToString(filmRegionPixelCount) +
+			", taskCount=" + ToString(renderEngine->taskCount) +
+			", tileSize=" + ToString(tileSize) +
+			", usePixelAtomics=" + ToString(renderEngine->taskConfig.film.usePixelAtomics ? 1 : 0) + ")";
+	SLG_LOG(msg);
+	std::cerr << msg << std::endl;
+}
+
+void PathOCLBaseOCLRenderThread::ClearAdaptiveBuffers() {
+	if (!renderEngine->IsCyclesAdaptiveGPUEnabled() || !adaptiveClearKernel || (adaptiveSubRegionPixelCount == 0u))
+		return;
+
+	const u_int wgSize = Max<u_int>(1u, static_cast<u_int>(adaptiveClearWorkGroupSize));
+	intersectionDevice->EnqueueKernel(adaptiveClearKernel,
+			HardwareDeviceRange(RoundUp<u_int>(adaptiveSubRegionPixelCount, wgSize)),
+			HardwareDeviceRange(wgSize));
+}
+
 void PathOCLBaseOCLRenderThread::InitRender() {
 	//--------------------------------------------------------------------------
 	// Film definition
@@ -632,6 +709,12 @@ void PathOCLBaseOCLRenderThread::InitRender() {
 	InitSampleResultsBuffer();
 
 	//--------------------------------------------------------------------------
+	// Allocate Cycles-style adaptive sampling buffers (if enabled)
+	//--------------------------------------------------------------------------
+
+	InitAdaptiveBuffers();
+
+	//--------------------------------------------------------------------------
 	// Allocate volume info buffers if required
 	//--------------------------------------------------------------------------
 
@@ -667,6 +750,12 @@ void PathOCLBaseOCLRenderThread::InitRender() {
 	for(ThreadFilmRPtr threadFilm: threadFilms) {
 		intersectionDevice->PushThreadCurrentDevice();
 		threadFilm->ClearFilm(intersectionDevice, filmClearKernel, filmClearWorkGroupSize);
+		intersectionDevice->PopThreadCurrentDevice();
+	}
+
+	if (renderEngine->IsCyclesAdaptiveGPUEnabled()) {
+		intersectionDevice->PushThreadCurrentDevice();
+		ClearAdaptiveBuffers();
 		intersectionDevice->PopThreadCurrentDevice();
 	}
 

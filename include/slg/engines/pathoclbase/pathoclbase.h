@@ -52,6 +52,8 @@ public:
 
 	static bool HasCachedKernels(const RenderConfig &renderConfig);
 
+	bool IsCyclesAdaptiveGPUEnabled() const { return cyclesAdaptiveGPUEnabled; }
+
 	friend class PathOCLBaseOCLRenderThread;
 
 	size_t maxMemPageSize;
@@ -90,6 +92,7 @@ protected:
 	
 	std::vector<std::string> additionalOpenCLKernelOptions, additionalCUDAKernelOptions;
 	bool writeKernelsToFile;
+	bool cyclesAdaptiveGPUEnabled;
 
 	// Pixel filter related variables
 	float *pixelFilterDistribution;

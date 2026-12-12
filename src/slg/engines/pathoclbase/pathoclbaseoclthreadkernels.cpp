@@ -266,6 +266,9 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 			RenderEngine::RenderEngineType2String(renderEngine->GetType()),
 			MachineEpsilon::GetMin(), MachineEpsilon::GetMax());
 
+	if (renderEngine->IsCyclesAdaptiveGPUEnabled())
+		kernelsParameters.push_back("-D SLG_ADAPTIVE_CYCLES=1");
+
 	const string kernelSource = GetKernelSources();
 
 	if (renderEngine->writeKernelsToFile) {
@@ -303,6 +306,13 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 
 	// Film clear kernel
 	CompileKernel(intersectionDevice, program, &filmClearKernel, &filmClearWorkGroupSize, "Film_Clear");
+
+	if (renderEngine->IsCyclesAdaptiveGPUEnabled()) {
+		CompileKernel(intersectionDevice, program, &adaptiveClearKernel, &adaptiveClearWorkGroupSize, "Adaptive_Clear");
+	} else {
+		delete adaptiveClearKernel;
+		adaptiveClearKernel = nullptr;
+	}
 
 	// Init kernel
 
@@ -374,6 +384,13 @@ void PathOCLBaseOCLRenderThread::SetInitKernelArgs(const u_int filmIndex) {
 
 	// Film parameters
 	argIndex = threadFilms[filmIndex]->SetFilmKernelArgs(intersectionDevice, initKernel, argIndex);
+
+	if (renderEngine->IsCyclesAdaptiveGPUEnabled()) {
+		intersectionDevice->SetKernelArg(initKernel, argIndex++, adaptiveActivePixelsBuff);
+		intersectionDevice->SetKernelArg(initKernel, argIndex++, adaptiveStateBuff);
+		intersectionDevice->SetKernelArg(initKernel, argIndex++, adaptiveAuxBuff);
+		intersectionDevice->SetKernelArg(initKernel, argIndex++, adaptiveClassACountBuff);
+	}
 
 	initKernelArgsCount = argIndex;
 }
@@ -466,6 +483,14 @@ void PathOCLBaseOCLRenderThread::SetAdvancePathsKernelArgs(HardwareDeviceKernel 
 	intersectionDevice->SetKernelArg(advancePathsKernel, argIndex++, pgicRadiancePhotonsBVHNodesBuff);
 	intersectionDevice->SetKernelArg(advancePathsKernel, argIndex++, pgicCausticPhotonsBuff);
 	intersectionDevice->SetKernelArg(advancePathsKernel, argIndex++, pgicCausticPhotonsBVHNodesBuff);
+
+	// Cycles-style adaptive sampling buffers (only present when compiled with -D SLG_ADAPTIVE_CYCLES=1)
+	if (renderEngine->IsCyclesAdaptiveGPUEnabled()) {
+		intersectionDevice->SetKernelArg(advancePathsKernel, argIndex++, adaptiveActivePixelsBuff);
+		intersectionDevice->SetKernelArg(advancePathsKernel, argIndex++, adaptiveStateBuff);
+		intersectionDevice->SetKernelArg(advancePathsKernel, argIndex++, adaptiveAuxBuff);
+		intersectionDevice->SetKernelArg(advancePathsKernel, argIndex++, adaptiveClassACountBuff);
+	}
 }
 
 void PathOCLBaseOCLRenderThread::SetAllAdvancePathsKernelArgs(const u_int filmIndex) {
@@ -510,6 +535,14 @@ void PathOCLBaseOCLRenderThread::SetKernelArgs() {
 	//--------------------------------------------------------------------------
 
 	SetInitKernelArgs(0);
+
+	if (renderEngine->IsCyclesAdaptiveGPUEnabled() && adaptiveClearKernel) {
+		u_int clearArgIndex = 0;
+		intersectionDevice->SetKernelArg(adaptiveClearKernel, clearArgIndex++, adaptiveSubRegionPixelCount);
+		intersectionDevice->SetKernelArg(adaptiveClearKernel, clearArgIndex++, adaptiveStateBuff);
+		intersectionDevice->SetKernelArg(adaptiveClearKernel, clearArgIndex++, adaptiveAuxBuff);
+		intersectionDevice->SetKernelArg(adaptiveClearKernel, clearArgIndex++, adaptiveClassACountBuff);
+	}
 }
 
 void PathOCLBaseOCLRenderThread::EnqueueAdvancePathsKernel() {

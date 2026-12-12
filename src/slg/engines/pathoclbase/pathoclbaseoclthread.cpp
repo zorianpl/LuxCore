@@ -113,6 +113,12 @@ PathOCLBaseOCLRenderThread::PathOCLBaseOCLRenderThread(const u_int index,
 	eyePathInfosBuff = nullptr;
 	directLightVolInfosBuff = nullptr;
 	pixelFilterBuff = nullptr;
+	adaptiveActivePixelsBuff = nullptr;
+	adaptiveStateBuff = nullptr;
+	adaptiveAuxBuff = nullptr;
+	adaptiveClassACountBuff = nullptr;
+	adaptiveSubRegionPixelCount = 0u;
+	adaptiveGeneration = 0u;
 
 	// OpenCL kernels
 	initSeedKernel = nullptr;
@@ -127,6 +133,8 @@ PathOCLBaseOCLRenderThread::PathOCLBaseOCLRenderThread(const u_int index,
 	advancePathsKernel_MK_SPLAT_SAMPLE = nullptr;
 	advancePathsKernel_MK_NEXT_SAMPLE = nullptr;
 	advancePathsKernel_MK_GENERATE_CAMERA_RAY = nullptr;
+	adaptiveClearKernel = nullptr;
+	adaptiveClearWorkGroupSize = 0;
 
 	initKernelArgsCount  = 0;
 
@@ -154,6 +162,7 @@ PathOCLBaseOCLRenderThread::~PathOCLBaseOCLRenderThread() {
 	delete advancePathsKernel_MK_SPLAT_SAMPLE;
 	delete advancePathsKernel_MK_NEXT_SAMPLE;
 	delete advancePathsKernel_MK_GENERATE_CAMERA_RAY;
+	delete adaptiveClearKernel;
 
 	delete[] gpuTaskStats;
 }
@@ -237,6 +246,11 @@ void PathOCLBaseOCLRenderThread::Stop() {
 	intersectionDevice->FreeBuffer(&eyePathInfosBuff);
 	intersectionDevice->FreeBuffer(&directLightVolInfosBuff);
 	intersectionDevice->FreeBuffer(&pixelFilterBuff);
+	intersectionDevice->FreeBuffer(&adaptiveActivePixelsBuff);
+	intersectionDevice->FreeBuffer(&adaptiveStateBuff);
+	intersectionDevice->FreeBuffer(&adaptiveAuxBuff);
+	intersectionDevice->FreeBuffer(&adaptiveClassACountBuff);
+	adaptiveSubRegionPixelCount = 0u;
 
 	started = false;
 
@@ -326,6 +340,9 @@ void PathOCLBaseOCLRenderThread::EndSceneEdit(const EditActionList &editActions)
 	InitKernels();
 
 	if (editActions.HasAnyAction()) {
+		if (renderEngine->IsCyclesAdaptiveGPUEnabled())
+			InitAdaptiveBuffers();
+
 		SetKernelArgs();
 
 		//----------------------------------------------------------------------
@@ -334,6 +351,8 @@ void PathOCLBaseOCLRenderThread::EndSceneEdit(const EditActionList &editActions)
 
 		// Clear the frame buffers
 		ClearThreadFilms();
+		if (renderEngine->IsCyclesAdaptiveGPUEnabled())
+			ClearAdaptiveBuffers();
 	}
 
 	// Reset statistics in order to be more accurate

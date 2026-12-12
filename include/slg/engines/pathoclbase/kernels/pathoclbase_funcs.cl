@@ -447,6 +447,16 @@ OPENCL_FORCE_INLINE bool DirectLight_BSDFSampling(
 		, __global const Photon* restrict pgicCausticPhotons \
 		, __global const IndexBVHArrayNode* restrict pgicCausticPhotonsBVHNodes
 
+#if defined(SLG_ADAPTIVE_CYCLES)
+#define KERNEL_ARGS_ADAPTIVE_CYCLES \
+		, __global const uint *adaptiveActivePixelsBuff \
+		, __global uint *adaptiveStateBuff \
+		, __global float *adaptiveAuxBuff \
+		, __global uint *adaptiveClassACountBuff
+#else
+#define KERNEL_ARGS_ADAPTIVE_CYCLES
+#endif
+
 #define KERNEL_ARGS \
 		__constant const GPUTaskConfiguration* restrict taskConfig \
 		, __global GPUTask *tasks \
@@ -511,7 +521,8 @@ OPENCL_FORCE_INLINE bool DirectLight_BSDFSampling(
 		, const uint elvcTilesYCount \
 		/* Images */ \
 		KERNEL_ARGS_IMAGEMAPS_PAGES \
-		KERNEL_ARGS_PHOTONGI
+		KERNEL_ARGS_PHOTONGI \
+		KERNEL_ARGS_ADAPTIVE_CYCLES
 
 
 //------------------------------------------------------------------------------
@@ -563,6 +574,7 @@ __kernel void Init(
 		__global Camera *camera,
 		__global const float* restrict cameraBokehDistribution
 		KERNEL_ARGS_FILM
+		KERNEL_ARGS_ADAPTIVE_CYCLES
 		) {
 	const size_t gid = get_global_id(0);
 
@@ -622,7 +634,7 @@ __kernel void Init(
 #endif
 				SAMPLER_PARAM);
 	} else {
-#if defined(RENDER_ENGINE_TILEPATHOCL) || defined(RENDER_ENGINE_RTPATHOCL)
+#if defined(RENDER_ENGINE_TILEPATHOCL) || defined(RENDER_ENGINE_RTPATHOCL) || defined(SLG_ADAPTIVE_CYCLES)
 		taskState->state = MK_DONE;
 #else
 		taskState->state = MK_GENERATE_CAMERA_RAY;
@@ -637,4 +649,25 @@ __kernel void Init(
 	__global GPUTaskStats *taskStat = &taskStats[gid];
 	taskStat->sampleCount = 0;
 }
+
+#if defined(SLG_ADAPTIVE_CYCLES)
+__kernel void Adaptive_Clear(
+		const uint subRegionPixelCount,
+		__global uint *adaptiveStateBuff,
+		__global float *adaptiveAuxBuff,
+		__global uint *adaptiveClassACountBuff) {
+	const size_t gid = get_global_id(0);
+	if (gid == 0)
+		adaptiveStateBuff[ADAPTIVE_STATE_SAMPLES_SINCE_CHECK] = 0u;
+	if (gid >= subRegionPixelCount)
+		return;
+
+	const size_t base = gid * 4u;
+	adaptiveAuxBuff[base + 0u] = 0.f;
+	adaptiveAuxBuff[base + 1u] = 0.f;
+	adaptiveAuxBuff[base + 2u] = 0.f;
+	adaptiveAuxBuff[base + 3u] = 0.f;
+	adaptiveClassACountBuff[gid] = 0u;
+}
+#endif
 // vim: autoindent noexpandtab tabstop=4 shiftwidth=4

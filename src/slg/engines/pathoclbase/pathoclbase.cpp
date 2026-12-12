@@ -39,6 +39,7 @@
 #include "slg/kernels/kernels.h"
 #include "slg/renderconfig.h"
 #include "slg/film/filters/filter.h"
+#include "slg/film/noiseestimation/cyclesadaptive.h"
 #include "slg/scene/scene.h"
 
 #include "luxcore/cfg.h"
@@ -56,6 +57,7 @@ PathOCLBaseRenderEngine::PathOCLBaseRenderEngine(RenderConfigRef rcfg,
 		compiledScene(nullptr), pixelFilterDistribution(nullptr), oclSampler(nullptr),
 		oclPixelFilter(nullptr), photonGICache(nullptr), lightSamplerSharedData(nullptr) {
 	writeKernelsToFile = false;
+	cyclesAdaptiveGPUEnabled = false;
 
 	//--------------------------------------------------------------------------
 	// Allocate all devices
@@ -177,6 +179,10 @@ void PathOCLBaseRenderEngine::InitGPUTaskConfiguration() {
 		// I need to use atomics in this case
 		taskConfig.film.usePixelAtomics = true;
 	}
+	if (cyclesAdaptiveGPUEnabled) {
+		// Multiple GPU threads may concurrently splat into the same active pixel
+		taskConfig.film.usePixelAtomics = true;
+	}
 }
 
 void PathOCLBaseRenderEngine::InitPixelFilterDistribution() {
@@ -229,6 +235,8 @@ string PathOCLBaseRenderEngine::GetCachedKernelsHash(const RenderConfig &renderC
 			useCPUs << "##" <<
 			useGPUs << "##" <<
 			oclDeviceConfig;
+	if (CyclesAdaptiveSampling::IsCyclesModeEnabled() && (renderEngineType == "PATHOCL"))
+		ssParams << "##cycles_gpu";
 
 	const string kernelSource = PathOCLBaseOCLRenderThread::GetKernelSources();
 
@@ -274,6 +282,32 @@ void PathOCLBaseRenderEngine::StartLockLess() {
 	//--------------------------------------------------------------------------
 
 	oclSampler = Sampler::FromPropertiesOCL(cfg);
+
+	// Enable Cycles-style adaptive sampling on GPU only for single-GPU PATHOCL + SOBOL
+	// with adaptiveStrength > 0 and no hybrid CPU native threads.
+	cyclesAdaptiveGPUEnabled = false;
+	if (CyclesAdaptiveSampling::IsCyclesModeEnabled()) {
+		string disableReason;
+		if (GetType() != PATHOCL)
+			disableReason = "unsupported render engine " + RenderEngineType2String(GetType()) + " (only PATHOCL)";
+		else if (!oclSampler || (oclSampler->type != slg::ocl::SOBOL))
+			disableReason = "unsupported sampler (only SOBOL)";
+		else if (oclSampler->sobol.adaptiveStrength <= 0.f)
+			disableReason = "adaptive.strength == 0";
+		else if (oclRenderThreadCount != 1)
+			disableReason = "requires single GPU device (found " + ToString(oclRenderThreadCount) + ")";
+		else if (nativeRenderThreadCount > 0)
+			disableReason = "hybrid CPU+GPU rendering not supported yet";
+
+		if (disableReason.empty()) {
+			cyclesAdaptiveGPUEnabled = true;
+			GetFilm().DisableNoiseEstimation();
+		} else {
+			const string msg = "[CyclesAdaptive] GPU disabled: " + disableReason;
+			SLG_LOG(msg);
+			std::cerr << msg << std::endl;
+		}
+	}
 
 	//--------------------------------------------------------------------------
 	// Filter
@@ -397,6 +431,7 @@ void PathOCLBaseRenderEngine::StopLockLess() {
 	photonGICache = nullptr;
 	delete[] pixelFilterDistribution;
 	pixelFilterDistribution = nullptr;
+	cyclesAdaptiveGPUEnabled = false;
 }
 
 void PathOCLBaseRenderEngine::BeginSceneEditLockLess() {

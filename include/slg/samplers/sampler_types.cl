@@ -146,16 +146,39 @@ typedef struct {
 #define SOBOL_MAX_DIMENSIONS 21201
 #define SOBOL_STARTOFFSET 32
 
+#if defined(SLG_OPENCL_KERNEL) && defined(SLG_ADAPTIVE_CYCLES)
+#define ADAPTIVE_STATE_ACTIVE_COUNT 0
+#define ADAPTIVE_STATE_GENERATION 1
+#define ADAPTIVE_STATE_SAMPLES_SINCE_CHECK 2
+#define ADAPTIVE_STATE_RESERVED 3
+
+#define SAMPLER_ADAPTIVE_PARAM_DECL \
+		, __global const uint *adaptiveActivePixelsBuff \
+		, __global uint *adaptiveStateBuff \
+		, __global float *adaptiveAuxBuff \
+		, __global uint *adaptiveClassACountBuff
+#define SAMPLER_ADAPTIVE_PARAM \
+		, adaptiveActivePixelsBuff \
+		, adaptiveStateBuff \
+		, adaptiveAuxBuff \
+		, adaptiveClassACountBuff
+#else
+#define SAMPLER_ADAPTIVE_PARAM_DECL
+#define SAMPLER_ADAPTIVE_PARAM
+#endif
+
 #define SAMPLER_PARAM_DECL \
 		, Seed *seed \
 		, __global void *samplerSharedDataBuff \
 		, __global void *samplesBuff \
 		, __global float *samplesDataBuff \
-		, __global SampleResult *sampleResultsBuff
+		, __global SampleResult *sampleResultsBuff \
+		SAMPLER_ADAPTIVE_PARAM_DECL
 #define SAMPLER_PARAM \
 		, seed \
 		, samplerSharedDataBuff \
 		, samplesBuff \
 		, samplesDataBuff \
-		, sampleResultsBuff
+		, sampleResultsBuff \
+		SAMPLER_ADAPTIVE_PARAM
 // vim: autoindent noexpandtab tabstop=4 shiftwidth=4

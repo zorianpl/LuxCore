@@ -1022,7 +1022,15 @@ __kernel void AdvancePaths_MK_NEXT_SAMPLE(
 
 	// Generate a new path and camera ray only it is not TILEPATHOCL
 #if !defined(RENDER_ENGINE_TILEPATHOCL) && !defined(RENDER_ENGINE_RTPATHOCL)
+#if defined(SLG_ADAPTIVE_CYCLES)
+	if (((__global SobolSample *)samplesBuff)[gid].rngGeneratorSeed.s3 == 0u) {
+		taskState->state = MK_DONE;
+		rays[gid].flags = RAY_FLAGS_MASKED;
+	} else
+		taskState->state = MK_GENERATE_CAMERA_RAY;
+#else
 	taskState->state = MK_GENERATE_CAMERA_RAY;
+#endif
 #else
 	taskState->state = MK_DONE;
 	// Mark the ray like like one to NOT trace

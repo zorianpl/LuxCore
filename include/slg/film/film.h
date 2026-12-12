@@ -320,6 +320,7 @@ public:
 	CyclesAdaptiveSampling *GetOrCreateCyclesAdaptive(const u_int tileSize);
 	CyclesAdaptiveSampling *GetCyclesAdaptive() { return cyclesAdaptive.get(); }
 	const CyclesAdaptiveSampling *GetCyclesAdaptive() const { return cyclesAdaptive.get(); }
+	void DisableNoiseEstimation();
 
 	//--------------------------------------------------------------------------
 	// Used by BCD denoiser plugin
