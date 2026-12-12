@@ -568,24 +568,24 @@ void CyclesAdaptiveSampling::RunConvergenceUpdate(Film &film) {
 
 	if (config.progressive) {
 		// Progressive mode (for equal-time benchmarks):
-		// When active list drops below 0.5% (either converged or paused at sample cap L),
-		// double the sample cap L (if capped pixels exist) and halve the threshold with
-		// reset=true so capped pixels return alongside newly unconverged pixels.
+		// When active list drops below 0.5%:
+		//   1. If capped pixels exist (and L < kMaxSampleCap), only double L and re-evaluate
+		//      with resetConverged=false (keeping currentThreshold unchanged) so converged
+		//      easy pixels stay paused while capped difficult pixels resume.
+		//   2. Only when cappedCount == 0 (nearly all pixels truly converged at currentThreshold),
+		//      halve currentThreshold with resetConverged=true.
 		int advances = 0;
 		while ((counts.activeCount < minActiveThreshold) && (advances < 12)) {
-			bool changed = false;
 			if (config.capEnable && (counts.cappedCount > 0u) &&
 					(currentSampleCap > 0u) && (currentSampleCap < kMaxSampleCap)) {
 				currentSampleCap *= 2u;
-				changed = true;
-			}
-			if (currentThreshold > 1e-5f) {
+				counts = RunConvergencePass(film, currentThreshold * 5.f, false);
+			} else if ((counts.cappedCount == 0u) && (currentThreshold > 1e-5f)) {
 				currentThreshold *= 0.5f;
-				changed = true;
-			}
-			if (!changed)
+				counts = RunConvergencePass(film, currentThreshold * 5.f, true);
+			} else {
 				break;
-			counts = RunConvergencePass(film, currentThreshold * 5.f, true);
+			}
 			++advances;
 		}
 		if (counts.activeCount == 0u) {
