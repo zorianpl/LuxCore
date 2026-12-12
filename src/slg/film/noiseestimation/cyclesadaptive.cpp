@@ -355,6 +355,55 @@ void CyclesAdaptiveSampling::ReportSamples(const u_int sampleCount, Film &film) 
 	}
 }
 
+bool CyclesAdaptiveSampling::IsExternalCheckDue(const uint64_t totalSamples) {
+	totalSamplesAccum.store(totalSamples, std::memory_order_relaxed);
+	return !fullyConverged.load(std::memory_order_acquire) &&
+			(totalSamples >= nextCheckSamples.load(std::memory_order_relaxed));
+}
+
+std::shared_ptr<const CyclesAdaptiveSampling::ActivePixelList> CyclesAdaptiveSampling::RunExternalCheck(
+		Film &film, const std::vector<const float *> &radianceGroups, const u_int filmWidth,
+		const float *aux4, const u_int *classA) {
+	while (checkInProgress.test_and_set(std::memory_order_acquire)) {
+		// Reset() may be running
+	}
+
+	// Load device data into the same per-pixel layout used by the CPU path.
+	// Note: the GPU film splat is unfiltered (pixel filter importance sampling, weight 1),
+	// so the RADIANCE_PER_PIXEL_NORMALIZED weight is the sample count N.
+	for (u_int sy = 0; sy < subRegionHeight; ++sy) {
+		for (u_int sx = 0; sx < subRegionWidth; ++sx) {
+			const size_t idx = static_cast<size_t>(sx) + static_cast<size_t>(sy) * subRegionWidth;
+			const size_t filmIdx = static_cast<size_t>(subRegion[0] + sx) +
+					static_cast<size_t>(subRegion[2] + sy) * filmWidth;
+			const size_t base = idx * 4u;
+
+			float r = 0.f, g = 0.f, b = 0.f;
+			for (const float *grp : radianceGroups) {
+				const float *p = &grp[filmIdx * 4u];
+				r += p[0];
+				g += p[1];
+				b += p[2];
+			}
+			fullBuf[base + 0u] = r;
+			fullBuf[base + 1u] = g;
+			fullBuf[base + 2u] = b;
+			fullBuf[base + 3u] = radianceGroups.empty() ? 0.f : radianceGroups[0][filmIdx * 4u + 3u];
+
+			// auxBuf[base + 3] is the host-owned converged flag: keep it
+			auxBuf[base + 0u] = aux4[base + 0u];
+			auxBuf[base + 1u] = aux4[base + 1u];
+			auxBuf[base + 2u] = aux4[base + 2u];
+			classACount[idx] = classA[idx];
+		}
+	}
+
+	RunConvergenceUpdate(film);
+	checkInProgress.clear(std::memory_order_release);
+
+	return GetActivePixels();
+}
+
 void CyclesAdaptiveSampling::CalibrateExposure(const Film &film) {
 	if (exposureCalibrated)
 		return;

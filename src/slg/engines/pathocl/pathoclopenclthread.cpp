@@ -31,6 +31,7 @@
 #include "slg/kernels/kernels.h"
 #include "slg/renderconfig.h"
 #include "slg/engines/pathocl/pathocl.h"
+#include "slg/film/noiseestimation/cyclesadaptive.h"
 
 using namespace std;
 using namespace luxrays;
@@ -127,6 +128,19 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 
 	const std::function<void()> pgicUpdateCallBack = std::bind(PGICUpdateCallBack, engine->compiledScene);
 
+	// Cycles-style adaptive sampling (GPU step G2): convergence check on the host
+	CyclesAdaptiveSampling *cyclesAdaptive = nullptr;
+	uint64_t cyclesTotalSamples = 0u;
+	double cyclesLastCheckTime = 0.0;
+	std::vector<float> cyclesAux;
+	std::vector<u_int> cyclesClassA;
+	if (engine->IsCyclesAdaptiveGPUEnabled()) {
+		cyclesAdaptive = engine->GetFilm().GetOrCreateCyclesAdaptive(
+				Max(1u, engine->oclSampler->sobol.tileSize));
+		cyclesAux.resize(static_cast<size_t>(adaptiveSubRegionPixelCount) * 4u);
+		cyclesClassA.resize(adaptiveSubRegionPixelCount);
+	}
+
 	while (!stop_token.stop_requested()) {
 		//if (threadIndex == 0)
 		//	SLG_LOG("[DEBUG] =================================");
@@ -207,6 +221,53 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 			iterations = Max<u_int>(iterations - 1, 1);
 		else
 			iterations = Min<u_int>(iterations + 1, 128);
+
+		if (cyclesAdaptive) {
+			// Kernels are idle here (after FinishQueue): read and reset the sample counter
+			u_int state[4];
+			intersectionDevice->EnqueueReadBuffer(adaptiveStateBuff, CL_TRUE, sizeof(u_int) * 4u, state);
+			if (state[2] > 0u) {
+				cyclesTotalSamples += state[2];
+				state[2] = 0u;
+				intersectionDevice->EnqueueWriteBuffer(adaptiveStateBuff, CL_TRUE, sizeof(u_int) * 4u, state);
+			}
+
+			const double now = WallClockTime();
+			if (cyclesAdaptive->IsExternalCheckDue(cyclesTotalSamples) &&
+					(now - cyclesLastCheckTime >= 0.5)) {
+				const double timeCheckStart = now;
+
+				threadFilms[0]->RecvFilm(intersectionDevice);
+				intersectionDevice->EnqueueReadBuffer(adaptiveAuxBuff, CL_FALSE,
+						sizeof(float) * cyclesAux.size(), cyclesAux.data());
+				intersectionDevice->EnqueueReadBuffer(adaptiveClassACountBuff, CL_FALSE,
+						sizeof(u_int) * cyclesClassA.size(), cyclesClassA.data());
+				intersectionDevice->FinishQueue();
+
+				Film &threadFilm = threadFilms[0]->GetFilm();
+				std::vector<const float *> groups;
+				for (u_int i = 0; i < threadFilm.GetRadianceGroupCount(); ++i)
+					groups.push_back(threadFilm.channel_RADIANCE_PER_PIXEL_NORMALIZEDs[i]->GetPixels());
+
+				std::shared_ptr<const CyclesAdaptiveSampling::ActivePixelList> active;
+				{
+					std::unique_lock<std::mutex> lock(*(engine->filmMutex));
+					active = cyclesAdaptive->RunExternalCheck(engine->GetFilm(), groups,
+							threadFilm.GetWidth(), cyclesAux.data(), cyclesClassA.data());
+				}
+
+				const u_int activeCount = active ? static_cast<u_int>(active->pixels.size()) : 0u;
+				if (activeCount > 0u)
+					intersectionDevice->EnqueueWriteBuffer(adaptiveActivePixelsBuff, CL_TRUE,
+							sizeof(u_int) * activeCount, active->pixels.data());
+				++adaptiveGeneration;
+				const u_int newState[4] = { activeCount, adaptiveGeneration, 0u, 0u };
+				intersectionDevice->EnqueueWriteBuffer(adaptiveStateBuff, CL_TRUE, sizeof(u_int) * 4u, newState);
+
+				cyclesLastCheckTime = WallClockTime();
+				totalTransferTime += cyclesLastCheckTime - timeCheckStart;
+			}
+		}
 
 		// Check halt conditions
 		if (engine->GetFilm().GetConvergence() == 1.f)

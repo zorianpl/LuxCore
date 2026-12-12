@@ -106,6 +106,18 @@ public:
 	// contention on totalSamplesAccum) and triggers a convergence check when due.
 	void ReportSamples(const u_int sampleCount, Film &film);
 
+	// GPU path (PATHOCL): the render thread counts samples itself and asks when a check is due.
+	bool IsExternalCheckDue(const uint64_t totalSamples);
+
+	// GPU path (PATHOCL): runs one convergence check on buffers read back from the device.
+	//   radianceGroups[g]: film-sized RADIANCE_PER_PIXEL_NORMALIZED (RGB sum + weight) of group g
+	//   aux4:              subRegion-sized class-A RGB sums (stride 4, .w unused)
+	//   classA:            subRegion-sized class-A sample counts
+	// Returns the new active pixel list (subRegion indices in Morton order).
+	std::shared_ptr<const ActivePixelList> RunExternalCheck(Film &film,
+			const std::vector<const float *> &radianceGroups, const u_int filmWidth,
+			const float *aux4, const u_int *classA);
+
 	u_int GetGeneration() const {
 		return currentGeneration.load(std::memory_order_acquire);
 	}
