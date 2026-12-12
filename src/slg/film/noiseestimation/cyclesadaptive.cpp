@@ -116,6 +116,8 @@ CyclesAdaptiveSampling::Config CyclesAdaptiveSampling::ConfigFromEnv() {
 	cfg.progressive = false;
 	cfg.capEnable = true;
 	cfg.exposureOverride = 0.f;
+	cfg.maxSamples = 0u;
+	cfg.stopTailFrac = 0.f;
 
 	if (const char *s = std::getenv("LUXCORE_ADAPTIVE_THRESHOLD")) {
 		const float val = static_cast<float>(std::atof(s));
@@ -154,6 +156,22 @@ CyclesAdaptiveSampling::Config CyclesAdaptiveSampling::ConfigFromEnv() {
 			if (std::isfinite(val) && val > 0.f)
 				cfg.exposureOverride = val;
 		}
+	}
+
+	if (const char *s = std::getenv("LUXCORE_ADAPTIVE_MAX_SAMPLES")) {
+		char *endPtr = nullptr;
+		const long long val = std::strtoll(s, &endPtr, 10);
+		if ((endPtr != s) && (val >= 0)) {
+			const long long clamped = Min<long long>(val, static_cast<long long>(kMaxSampleCap));
+			cfg.maxSamples = static_cast<u_int>(clamped);
+		}
+	}
+
+	if (const char *s = std::getenv("LUXCORE_ADAPTIVE_STOP_TAIL")) {
+		char *endPtr = nullptr;
+		const float val = std::strtof(s, &endPtr);
+		if ((endPtr != s) && std::isfinite(val) && (val >= 0.f) && (val <= 1.f))
+			cfg.stopTailFrac = val;
 	}
 
 	return cfg;
@@ -295,6 +313,8 @@ void CyclesAdaptiveSampling::Reset(const Film &film, const u_int tileSize) {
 			", window=" + string(std::getenv("LUXCORE_ADAPTIVE_WINDOW") ? std::getenv("LUXCORE_ADAPTIVE_WINDOW") : "0") +
 			", cap=" + (config.capEnable ? ToString(currentSampleCap) : string("off")) +
 			", capFrac=" + ToString(capFrac) +
+			", maxSamples=" + (config.maxSamples > 0u ? ToString(config.maxSamples) : string("off")) +
+			", stopTail=" + (config.stopTailFrac > 0.f ? ToString(config.stopTailFrac) : string("off")) +
 			", exposure=" + (exposureCalibrated ? ToString(exposureScale) : string("auto")) + ")";
 	SLG_LOG(msg);
 	std::cerr << msg << std::endl;
@@ -492,19 +512,34 @@ CyclesAdaptiveSampling::PassCounts CyclesAdaptiveSampling::RunConvergencePass(Fi
 	const float invEffThreshold = (effectiveThreshold > 0.f) ? (1.f / effectiveThreshold) : 0.f;
 	const bool useCap = config.capEnable && (currentSampleCap > 0u) && (currentSampleCap < kMaxSampleCap);
 	const float capFloat = static_cast<float>(currentSampleCap);
+	const bool useMaxSamples = (config.maxSamples > 0u);
+	const float maxSamplesFloat = static_cast<float>(config.maxSamples);
 	static const u_int errorWindow = []() {
 		const char *e = std::getenv("LUXCORE_ADAPTIVE_WINDOW");
 		const int v = e ? std::atoi(e) : 0;
 		return static_cast<u_int>((v > 0) ? Min(v, 4) : 0);
 	}();
 
-	PassCounts counts{ 0u, 0u, 0u };
+	PassCounts counts{ 0u, 0u, 0u, 0u };
 
 	for (u_int sy = 0; sy < subRegionHeight; ++sy) {
 		const u_int py = subRegion[2] + sy;
 		for (u_int sx = 0; sx < subRegionWidth; ++sx) {
 			const u_int idx = sx + sy * subRegionWidth;
 			const size_t base = static_cast<size_t>(idx) * 4u;
+
+			const float n = fullBuf[base + 3u];
+			if (useMaxSamples && (n >= maxSamplesFloat)) {
+				// Hard per-pixel sample limit (W1): permanently done regardless of resetConverged or L
+				auxBuf[base + 3u] = 1.f;
+				cappedFlags[idx] = static_cast<uint8_t>(0);
+				++counts.saturatedCount;
+				if (writeNoise) {
+					const float zero = 0.f;
+					film.channel_NOISE->SetPixel(subRegion[0] + sx, py, &zero);
+				}
+				continue;
+			}
 
 			const bool wasConverged = (auxBuf[base + 3u] != 0.f);
 			if (!resetConverged && wasConverged) {
@@ -516,7 +551,6 @@ CyclesAdaptiveSampling::PassCounts CyclesAdaptiveSampling::RunConvergencePass(Fi
 				continue;
 			}
 
-			const float n = fullBuf[base + 3u];
 			const u_int nA = classACount[idx];
 			if ((n < static_cast<float>(resolvedMinSamples)) || (nA == 0u) || (static_cast<float>(nA) >= n)) {
 				auxBuf[base + 3u] = 0.f;
@@ -618,7 +652,10 @@ CyclesAdaptiveSampling::PassCounts CyclesAdaptiveSampling::RunConvergencePass(Fi
 void CyclesAdaptiveSampling::FilterX() {
 	// Based on Blender Cycles (Apache-2.0), film_adaptive_sampling_filter_x:
 	// In-place horizontal 1-pixel dilation of active pixels (!converged && !capped).
-	// Converged neighbors are reactivated only if they are not paused at the sample cap L.
+	// Converged neighbors are reactivated only if they are not paused at the sample cap L
+	// and have not reached the hard maxSamples limit.
+	const bool useMaxSamples = (config.maxSamples > 0u);
+	const float maxSamplesFloat = static_cast<float>(config.maxSamples);
 	for (u_int sy = 0; sy < subRegionHeight; ++sy) {
 		bool prevInactive = true;
 		const size_t rowStart = static_cast<size_t>(sy) * subRegionWidth;
@@ -626,10 +663,12 @@ void CyclesAdaptiveSampling::FilterX() {
 			const size_t idx = rowStart + sx;
 			const bool curInactive = (auxBuf[idx * 4u + 3u] != 0.f) || (cappedFlags[idx] != 0u);
 			if (!curInactive) {
-				if (prevInactive && (sx > 0u) && (cappedFlags[idx - 1u] == 0u))
+				if (prevInactive && (sx > 0u) && (cappedFlags[idx - 1u] == 0u) &&
+						(!useMaxSamples || (fullBuf[(idx - 1u) * 4u + 3u] < maxSamplesFloat)))
 					auxBuf[(idx - 1u) * 4u + 3u] = 0.f;
 			} else {
-				if (!prevInactive && (cappedFlags[idx] == 0u))
+				if (!prevInactive && (cappedFlags[idx] == 0u) &&
+						(!useMaxSamples || (fullBuf[idx * 4u + 3u] < maxSamplesFloat)))
 					auxBuf[idx * 4u + 3u] = 0.f;
 			}
 			prevInactive = curInactive;
@@ -640,16 +679,20 @@ void CyclesAdaptiveSampling::FilterX() {
 void CyclesAdaptiveSampling::FilterY() {
 	// Based on Blender Cycles (Apache-2.0), film_adaptive_sampling_filter_y:
 	// In-place vertical 1-pixel dilation of active pixels (completes 3x3 dilation after FilterX).
+	const bool useMaxSamples = (config.maxSamples > 0u);
+	const float maxSamplesFloat = static_cast<float>(config.maxSamples);
 	for (u_int sx = 0; sx < subRegionWidth; ++sx) {
 		bool prevInactive = true;
 		for (u_int sy = 0; sy < subRegionHeight; ++sy) {
 			const size_t idx = static_cast<size_t>(sy) * subRegionWidth + sx;
 			const bool curInactive = (auxBuf[idx * 4u + 3u] != 0.f) || (cappedFlags[idx] != 0u);
 			if (!curInactive) {
-				if (prevInactive && (sy > 0u) && (cappedFlags[idx - subRegionWidth] == 0u))
+				if (prevInactive && (sy > 0u) && (cappedFlags[idx - subRegionWidth] == 0u) &&
+						(!useMaxSamples || (fullBuf[(idx - subRegionWidth) * 4u + 3u] < maxSamplesFloat)))
 					auxBuf[(idx - subRegionWidth) * 4u + 3u] = 0.f;
 			} else {
-				if (!prevInactive && (cappedFlags[idx] == 0u))
+				if (!prevInactive && (cappedFlags[idx] == 0u) &&
+						(!useMaxSamples || (fullBuf[idx * 4u + 3u] < maxSamplesFloat)))
 					auxBuf[idx * 4u + 3u] = 0.f;
 			}
 			prevInactive = curInactive;
@@ -667,34 +710,39 @@ void CyclesAdaptiveSampling::RunConvergenceUpdate(Film &film) {
 	PassCounts counts = RunConvergencePass(film, currentThreshold * 5.f, false);
 
 	const u_int minActiveThreshold = Max(1u, Min(16384u, subRegionPixelCount / 200u));
+	const u_int maxCapLimit = (config.maxSamples > 0u) ? Min(kMaxSampleCap, config.maxSamples) : kMaxSampleCap;
+	bool stopTailTriggered = false;
+	bool allMaxSamplesReached = false;
 
 	if (config.progressive) {
 		// Progressive mode (for equal-time benchmarks):
 		// When active list drops below 0.5%:
 		//   1. If capped pixels exceed capFrac of the subRegion (large difficult area, not
-		//      just isolated fireflies) and L < kMaxSampleCap: only double L with
+		//      just isolated fireflies) and L < maxCapLimit: only double L with
 		//      resetConverged=false (keep currentThreshold unchanged).
 		//   2. Otherwise, if currentThreshold > 1e-5: only halve currentThreshold with
 		//      resetConverged=true; pixels with N >= L remain paused at the cap so fireflies
 		//      wait until enough of the image catches up to L (> capFrac).
-		//   3. Fallback: if currentThreshold <= 1e-5 and capped pixels remain (L < kMaxSampleCap),
+		//   3. Fallback: if currentThreshold <= 1e-5 and capped pixels remain (L < maxCapLimit),
 		//      double L with resetConverged=false so rendering cannot stall.
 		const float capFrac = ReadCapFracFromEnv();
 		const double capFracPixels = static_cast<double>(capFrac) * static_cast<double>(subRegionPixelCount);
 		int advances = 0;
 		while ((counts.activeCount < minActiveThreshold) && (advances < 12)) {
+			if ((config.maxSamples > 0u) && (counts.saturatedCount >= subRegionPixelCount))
+				break;
 			const bool canRaiseCap = config.capEnable && (counts.cappedCount > 0u) &&
-					(currentSampleCap > 0u) && (currentSampleCap < kMaxSampleCap);
+					(currentSampleCap > 0u) && (currentSampleCap < maxCapLimit);
 			const bool manyCapped = canRaiseCap &&
 					(static_cast<double>(counts.cappedCount) > capFracPixels);
 			if (manyCapped) {
-				currentSampleCap *= 2u;
+				currentSampleCap = Min(currentSampleCap * 2u, maxCapLimit);
 				counts = RunConvergencePass(film, currentThreshold * 5.f, false);
 			} else if (currentThreshold > 1e-5f) {
 				currentThreshold *= 0.5f;
 				counts = RunConvergencePass(film, currentThreshold * 5.f, true);
 			} else if (canRaiseCap) {
-				currentSampleCap *= 2u;
+				currentSampleCap = Min(currentSampleCap * 2u, maxCapLimit);
 				counts = RunConvergencePass(film, currentThreshold * 5.f, false);
 			} else {
 				break;
@@ -702,44 +750,78 @@ void CyclesAdaptiveSampling::RunConvergenceUpdate(Film &film) {
 			++advances;
 		}
 		if (counts.activeCount == 0u) {
-			// Guard against degenerate zero-variance scenes (e.g. solid black): keep all pixels active
-			for (u_int i = 0; i < subRegionPixelCount; ++i) {
-				auxBuf[static_cast<size_t>(i) * 4u + 3u] = 0.f;
-				cappedFlags[i] = static_cast<uint8_t>(0);
+			if ((config.maxSamples > 0u) && (counts.saturatedCount >= subRegionPixelCount)) {
+				allMaxSamplesReached = true;
+			} else if (config.maxSamples > 0u) {
+				// Guard against degenerate zero-variance scenes while respecting hard maxSamples
+				const float maxSamplesFloat = static_cast<float>(config.maxSamples);
+				u_int reactivated = 0u;
+				for (u_int i = 0; i < subRegionPixelCount; ++i) {
+					const size_t base = static_cast<size_t>(i) * 4u;
+					if (fullBuf[base + 3u] < maxSamplesFloat) {
+						auxBuf[base + 3u] = 0.f;
+						cappedFlags[i] = static_cast<uint8_t>(0);
+						++reactivated;
+					}
+				}
+				counts.activeCount = reactivated;
+				counts.unconvergedCount = reactivated;
+				counts.cappedCount = 0u;
+				if (reactivated == 0u)
+					allMaxSamplesReached = true;
+			} else {
+				// Guard against degenerate zero-variance scenes (e.g. solid black): keep all pixels active
+				for (u_int i = 0; i < subRegionPixelCount; ++i) {
+					auxBuf[static_cast<size_t>(i) * 4u + 3u] = 0.f;
+					cappedFlags[i] = static_cast<uint8_t>(0);
+				}
+				counts.activeCount = subRegionPixelCount;
+				counts.unconvergedCount = subRegionPixelCount;
+				counts.cappedCount = 0u;
 			}
-			counts.activeCount = subRegionPixelCount;
-			counts.unconvergedCount = subRegionPixelCount;
-			counts.cappedCount = 0u;
 		}
-	} else if (config.capEnable && (counts.unconvergedCount > 0u) && (counts.cappedCount > 0u) &&
-			(counts.activeCount < minActiveThreshold)) {
-		// Non-progressive (stop) mode: raise sample cap L so capped unconverged pixels return
-		// and continue converging toward the target threshold without modifying the threshold.
-		int raises = 0;
-		while ((counts.activeCount < minActiveThreshold) && (counts.cappedCount > 0u) &&
-				(currentSampleCap < kMaxSampleCap) && (raises < 16)) {
-			currentSampleCap *= 2u;
-			counts = RunConvergencePass(film, currentThreshold * 5.f, false);
-			++raises;
+	} else {
+		// Non-progressive (stop) mode: optional stop-tail cutoff (W2) before raising L further
+		const double stopTailPixels = (config.stopTailFrac > 0.f) ?
+				(static_cast<double>(config.stopTailFrac) * static_cast<double>(subRegionPixelCount)) : 0.0;
+		if ((config.stopTailFrac > 0.f) && config.capEnable &&
+				(currentSampleCap >= 8u * resolvedMinSamples) &&
+				(counts.unconvergedCount > 0u) &&
+				(static_cast<double>(counts.unconvergedCount) < stopTailPixels)) {
+			stopTailTriggered = true;
+		} else if (config.capEnable && (counts.unconvergedCount > 0u) && (counts.cappedCount > 0u) &&
+				(counts.activeCount < minActiveThreshold)) {
+			// Raise sample cap L so capped unconverged pixels return and continue converging
+			// toward the target threshold without modifying the threshold.
+			int raises = 0;
+			while ((counts.activeCount < minActiveThreshold) && (counts.cappedCount > 0u) &&
+					(currentSampleCap < maxCapLimit) && (raises < 16)) {
+				currentSampleCap = Min(currentSampleCap * 2u, maxCapLimit);
+				counts = RunConvergencePass(film, currentThreshold * 5.f, false);
+				++raises;
+			}
 		}
 	}
 
-	if (config.filterEnable && (counts.activeCount > 0u) && (counts.activeCount < subRegionPixelCount)) {
-		FilterX();
-		FilterY();
-	}
-
-	// Compact active pixels (!converged && !capped) in fixed Morton traversal order
 	std::vector<u_int> newActive;
-	newActive.reserve(counts.activeCount);
-	for (const u_int idx : mortonOrder) {
-		if ((auxBuf[static_cast<size_t>(idx) * 4u + 3u] == 0.f) && (cappedFlags[idx] == 0u))
-			newActive.push_back(idx);
+	if (!stopTailTriggered && !allMaxSamplesReached) {
+		if (config.filterEnable && (counts.activeCount > 0u) && (counts.activeCount < subRegionPixelCount)) {
+			FilterX();
+			FilterY();
+		}
+
+		// Compact active pixels (!converged && !capped) in fixed Morton traversal order
+		newActive.reserve(counts.activeCount);
+		for (const u_int idx : mortonOrder) {
+			if ((auxBuf[static_cast<size_t>(idx) * 4u + 3u] == 0.f) && (cappedFlags[idx] == 0u))
+				newActive.push_back(idx);
+		}
 	}
 	const u_int finalActiveCount = static_cast<u_int>(newActive.size());
 
 	// Update diagnostic NOISE channel for pixels re-activated by the 3x3 neighbor filter
-	if (config.filterEnable && film.HasChannel(Film::NOISE) && film.channel_NOISE) {
+	if (!stopTailTriggered && !allMaxSamplesReached &&
+			config.filterEnable && film.HasChannel(Film::NOISE) && film.channel_NOISE) {
 		for (const u_int idx : newActive) {
 			const u_int sx = idx % subRegionWidth;
 			const u_int sy = idx / subRegionWidth;
@@ -765,17 +847,26 @@ void CyclesAdaptiveSampling::RunConvergenceUpdate(Film &film) {
 			(100.0 * static_cast<double>(finalActiveCount) / static_cast<double>(subRegionPixelCount)) : 0.0;
 	const string capStr = config.capEnable ? ToString(currentSampleCap) : string("off");
 
-	if ((counts.unconvergedCount == 0u) && (finalActiveCount == 0u) && !config.progressive) {
+	const bool isDone = stopTailTriggered || allMaxSamplesReached ||
+			((counts.unconvergedCount == 0u) && (finalActiveCount == 0u) && !config.progressive);
+	if (isDone) {
 		fullyConverged.store(true, std::memory_order_release);
 		nextCheckSamples.store(std::numeric_limits<uint64_t>::max(), std::memory_order_relaxed);
 		film.SetConvergence(1.f);
 
+		const string doneReason = stopTailTriggered ?
+				(" -> stop tail reached (unconverged=" + ToString(counts.unconvergedCount) + "), rendering done.") :
+				(allMaxSamplesReached ?
+						" -> maxSamples reached for all pixels, rendering done." :
+						" -> 100% converged, rendering done.");
 		const string msg = "[CyclesAdaptive] Check #" + ToString(checkCount) +
 				": active=0/" + ToString(subRegionPixelCount) +
-				" (0%), capped=0, cap=" + capStr +
+				" (0%), capped=" + ToString(counts.cappedCount) +
+				", maxLimit=" + ToString(counts.saturatedCount) +
+				", cap=" + capStr +
 				", avgSpp=" + ToString(avgSpp) +
 				", threshold=" + ToString(currentThreshold) +
-				" -> 100% converged, rendering done.";
+				doneReason;
 		SLG_LOG(msg);
 		std::cerr << msg << std::endl;
 	} else {
@@ -795,6 +886,7 @@ void CyclesAdaptiveSampling::RunConvergenceUpdate(Film &film) {
 		const string msg = "[CyclesAdaptive] Check #" + ToString(checkCount) +
 				": active=" + ToString(finalActiveCount) + "/" + ToString(subRegionPixelCount) +
 				" (" + ToString(activePct) + "%), capped=" + ToString(counts.cappedCount) +
+				", maxLimit=" + ToString(counts.saturatedCount) +
 				", cap=" + capStr +
 				", avgSpp=" + ToString(avgSpp) +
 				", threshold=" + ToString(currentThreshold);

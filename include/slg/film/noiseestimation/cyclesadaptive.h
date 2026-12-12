@@ -56,6 +56,8 @@ public:
 		bool progressive;      // Halve threshold & reset on full convergence instead of stopping (default false)
 		bool capEnable;        // Enable per-pixel growing sample cap L (default true; prevents firefly starvation)
 		float exposureOverride; // <= 0 means auto-calibrate from Film imagepipeline[0] or AutoLinear
+		u_int maxSamples;      // Hard per-pixel sample limit (0 = disabled; pixels with N >= maxSamples stay done)
+		float stopTailFrac;    // Stop-mode tail fraction (0 = disabled; stop when unconverged < frac * pixels and L >= 8 * minSamples)
 	};
 
 	// Immutable active pixel list shared lock-free across CPU render threads via shared_ptr.
@@ -134,12 +136,15 @@ public:
 	u_int GetTileSize() const { return tileSizeUsed; }
 	bool IsProgressive() const { return config.progressive; }
 	bool IsConverged() const { return fullyConverged.load(std::memory_order_acquire); }
+	u_int GetMaxSamples() const { return config.maxSamples; }
+	float GetStopTailFrac() const { return config.stopTailFrac; }
 
 private:
 	struct PassCounts {
 		u_int activeCount;       // !converged && !capped
 		u_int unconvergedCount;  // !converged (including capped)
 		u_int cappedCount;       // !converged && capped (temporarily paused at sample cap L)
+		u_int saturatedCount;    // permanently finished by hard maxSamples limit
 	};
 
 	void InitMortonOrder(const u_int tileSize);

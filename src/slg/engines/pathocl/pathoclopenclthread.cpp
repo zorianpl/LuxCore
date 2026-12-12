@@ -239,9 +239,14 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 				intersectionDevice->EnqueueWriteBuffer(adaptiveStateBuff, CL_TRUE, sizeof(u_int) * 4u, state);
 			}
 
+			// In stop mode with W1/W2 enabled, once active pixels drop below taskCount,
+			// bypass cyclesCheckInterval so checks run after every batch to limit tail oversampling.
+			const bool stopFastCheck = !cyclesAdaptive->IsProgressive() &&
+					((cyclesAdaptive->GetMaxSamples() > 0u) || (cyclesAdaptive->GetStopTailFrac() > 0.f)) &&
+					(state[0] < taskCount);
 			const double now = WallClockTime();
 			if (cyclesAdaptive->IsExternalCheckDue(cyclesTotalSamples) &&
-					(now - cyclesLastCheckTime >= cyclesCheckInterval)) {
+					(stopFastCheck || (now - cyclesLastCheckTime >= cyclesCheckInterval))) {
 				const double timeCheckStart = now;
 
 				threadFilms[0]->RecvFilm(intersectionDevice);
