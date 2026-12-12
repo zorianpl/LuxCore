@@ -292,6 +292,7 @@ void CyclesAdaptiveSampling::Reset(const Film &film, const u_int tileSize) {
 			", step=" + ToString(config.adaptiveStep) +
 			", filter=" + ToString(config.filterEnable ? 1 : 0) +
 			", progressive=" + ToString(config.progressive ? 1 : 0) +
+			", window=" + string(std::getenv("LUXCORE_ADAPTIVE_WINDOW") ? std::getenv("LUXCORE_ADAPTIVE_WINDOW") : "0") +
 			", cap=" + (config.capEnable ? ToString(currentSampleCap) : string("off")) +
 			", capFrac=" + ToString(capFrac) +
 			", exposure=" + (exposureCalibrated ? ToString(exposureScale) : string("auto")) + ")";
@@ -491,6 +492,11 @@ CyclesAdaptiveSampling::PassCounts CyclesAdaptiveSampling::RunConvergencePass(Fi
 	const float invEffThreshold = (effectiveThreshold > 0.f) ? (1.f / effectiveThreshold) : 0.f;
 	const bool useCap = config.capEnable && (currentSampleCap > 0u) && (currentSampleCap < kMaxSampleCap);
 	const float capFloat = static_cast<float>(currentSampleCap);
+	static const u_int errorWindow = []() {
+		const char *e = std::getenv("LUXCORE_ADAPTIVE_WINDOW");
+		const int v = e ? std::atoi(e) : 0;
+		return static_cast<u_int>((v > 0) ? Min(v, 4) : 0);
+	}();
 
 	PassCounts counts{ 0u, 0u, 0u };
 
@@ -531,14 +537,48 @@ CyclesAdaptiveSampling::PassCounts CyclesAdaptiveSampling::RunConvergencePass(Fi
 			// Based on Blender Cycles (Apache-2.0), intern/cycles/kernel/film/adaptive_sampling.h.
 			// Using exact per-pixel nA matches Cycles' |I - A| / N identically when nA == N / 2,
 			// while remaining unbiased when asynchronous CPU threads finish at N % 4 != 0.
-			const float invN = 1.f / n;
-			const float invNA = 1.f / static_cast<float>(nA);
-			const float meanR = fullBuf[base + 0u] * invN;
-			const float meanG = fullBuf[base + 1u] * invN;
-			const float meanB = fullBuf[base + 2u] * invN;
-			const float auxMeanR = auxBuf[base + 0u] * invNA;
-			const float auxMeanG = auxBuf[base + 1u] * invNA;
-			const float auxMeanB = auxBuf[base + 2u] * invNA;
+			// Optional (LUXCORE_ADAPTIVE_WINDOW=r): estimate the error on the sums of a
+			// (2r+1)x(2r+1) window instead of a single pixel. The per-pixel estimate at low
+			// sample counts is itself very noisy, so smooth low-frequency noise (e.g. indirect
+			// light on walls) lets single pixels "converge" too early.
+			double sumR = fullBuf[base + 0u], sumG = fullBuf[base + 1u], sumB = fullBuf[base + 2u];
+			double sumN = n;
+			double aR = auxBuf[base + 0u], aG = auxBuf[base + 1u], aB = auxBuf[base + 2u];
+			double aN = static_cast<double>(nA);
+			if (errorWindow > 0u) {
+				sumR = sumG = sumB = sumN = aR = aG = aB = aN = 0.0;
+				const u_int x0 = (sx >= errorWindow) ? (sx - errorWindow) : 0u;
+				const u_int x1 = Min(subRegionWidth - 1u, sx + errorWindow);
+				const u_int y0 = (sy >= errorWindow) ? (sy - errorWindow) : 0u;
+				const u_int y1 = Min(subRegionHeight - 1u, sy + errorWindow);
+				for (u_int wy = y0; wy <= y1; ++wy) {
+					for (u_int wx = x0; wx <= x1; ++wx) {
+						const size_t wIdx = static_cast<size_t>(wx) + static_cast<size_t>(wy) * subRegionWidth;
+						const size_t wBase = wIdx * 4u;
+						const u_int wNA = classACount[wIdx];
+						const float wN = fullBuf[wBase + 3u];
+						if ((wNA == 0u) || (static_cast<float>(wNA) >= wN))
+							continue;
+						sumR += fullBuf[wBase + 0u];
+						sumG += fullBuf[wBase + 1u];
+						sumB += fullBuf[wBase + 2u];
+						sumN += wN;
+						aR += auxBuf[wBase + 0u];
+						aG += auxBuf[wBase + 1u];
+						aB += auxBuf[wBase + 2u];
+						aN += static_cast<double>(wNA);
+					}
+				}
+			}
+
+			const float invN = static_cast<float>(1.0 / sumN);
+			const float invNA = static_cast<float>(1.0 / aN);
+			const float meanR = static_cast<float>(sumR) * invN;
+			const float meanG = static_cast<float>(sumG) * invN;
+			const float meanB = static_cast<float>(sumB) * invN;
+			const float auxMeanR = static_cast<float>(aR) * invNA;
+			const float auxMeanG = static_cast<float>(aG) * invNA;
+			const float auxMeanB = static_cast<float>(aB) * invNA;
 
 			const float errorDiff = (std::fabs(meanR - auxMeanR) +
 					std::fabs(meanG - auxMeanG) +
