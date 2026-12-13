@@ -295,9 +295,13 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 		kernelsParameters.insert(kernelsParameters.end(), renderEngine->additionalCUDAKernelOptions.begin(), renderEngine->additionalCUDAKernelOptions.end());
 
 	// Build the kernel source/parameters hash
+	// The path sort buffer has a fixed size (SLG_SORT_MAX): include the sort limit
+	// in the hash so a task count change across it (RTPATHOCL film resize) runs
+	// the check below again
 	const string newKernelSrcHash = oclKernelPersistentCache::HashString(oclKernelPersistentCache::ToOptsString(kernelsParameters))
 			+ "-" +
-			oclKernelPersistentCache::HashString(kernelSource);
+			oclKernelPersistentCache::HashString(kernelSource) +
+			((renderEngine->taskCount > 4194304u) ? "-nosort" : "");
 	if (newKernelSrcHash == kernelSrcHash) {
 		// There is no need to re-compile the kernel
 		return;
