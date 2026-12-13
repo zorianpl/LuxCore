@@ -21,6 +21,8 @@
 #include <iostream>
 #include <fstream>
 #include <string.h>
+#include <algorithm>
+#include <sstream>
 
 #include <boost/algorithm/string/replace.hpp>
 #include <boost/algorithm/string/trim.hpp>
@@ -37,7 +39,14 @@
 using namespace std;
 using namespace luxrays;
 
+// Test option: architecture forced while compiling CUBIN files for other GPUs
+// (LUXCORE_CUDA_CUBIN_ARCHS), empty = the architecture of the current device
+static string forcedCudaArchitecture;
+
 static string GetCuda10Architecture() {
+	if (!forcedCudaArchitecture.empty())
+		return forcedCudaArchitecture;
+
 	CUdevice device;
 	int major, minor;
 	CHECK_CUDA_ERROR(cuCtxGetDevice(&device));
@@ -72,6 +81,24 @@ static bool UseCubin() {
 	}();
 
 	return enabled && nvrtcGetCUBINSize && nvrtcGetCUBIN;
+}
+
+// CUBIN cache file name: the same on every OS for the same kernel code, so ready
+// CUBIN files can be copied to other machines. The OS define is not used by the
+// kernels and the source line endings depend on the git checkout (CRLF on Windows).
+static string GetCubinCacheName(const vector<string> &kernelsParameters, const string &kernelSource) {
+	vector<string> params;
+	for (auto const &p : kernelsParameters) {
+		if ((p != "-D LUXRAYS_OS_WINDOWS") && (p != "-D LUXRAYS_OS_LINUX") && (p != "-D LUXRAYS_OS_APPLE"))
+			params.push_back(p);
+	}
+
+	string source = kernelSource;
+	source.erase(remove(source.begin(), source.end(), '\r'), source.end());
+
+	return oclKernelPersistentCache::HashString(oclKernelPersistentCache::ToOptsString(params)) +
+			"-" + oclKernelPersistentCache::HashString(source) +
+			"_sm_" + GetCuda10Architecture() + ".cubin";
 }
 
 //------------------------------------------------------------------------------
@@ -187,11 +214,11 @@ bool cudaKernelPersistentCache::CompilePTX(const vector<string> &kernelsParamete
 
 	// Check if the kernel is available in the cache
 
-	const string kernelName =
-			oclKernelPersistentCache::HashString(oclKernelPersistentCache::ToOptsString(kernelsParameters))
+	const string kernelName = cubin ? GetCubinCacheName(kernelsParameters, kernelSource) :
+			(oclKernelPersistentCache::HashString(oclKernelPersistentCache::ToOptsString(kernelsParameters))
 			+ "-" +
 			oclKernelPersistentCache::HashString(kernelSource) +
-                        (cubin ? ("_sm_" + GetCuda10Architecture() + ".cubin") : ("_compute_" + GetCuda10Architecture() + ".ptx"));
+			"_compute_" + GetCuda10Architecture() + ".ptx");
 	const std::filesystem::path dirPath = GetCacheDir(appName);
 	const std::filesystem::path filePath = dirPath / kernelName;
 	const string fileName = filePath.generic_string();
@@ -286,6 +313,31 @@ CUmodule cudaKernelPersistentCache::Compile(const vector<string> &kernelsParamet
 		CHECK_CUDA_ERROR(cuModuleLoadDataEx(&module, ptx, 0, 0, 0));
 
 		delete[] ptx;
+
+		// Test option: LUXCORE_CUDA_CUBIN_ARCHS=75,89,120 also compiles and stores (without
+		// loading) the CUBIN files of the listed architectures, to copy them to other machines
+		const char *extraArchs = getenv("LUXCORE_CUDA_CUBIN_ARCHS");
+		if (UseCubin() && extraArchs) {
+			std::istringstream archStream(extraArchs);
+			string arch;
+			while (getline(archStream, arch, ',')) {
+				boost::trim(arch);
+				if (arch.empty() || (arch == GetCuda10Architecture()))
+					continue;
+
+				forcedCudaArchitecture = arch;
+				char *otherBin = nullptr;
+				size_t otherBinSize;
+				bool otherCached;
+				string otherError;
+				const bool done = CompilePTX(kernelsParameters, kernelSource, programName,
+						&otherBin, &otherBinSize, &otherCached, &otherError, true);
+				forcedCudaArchitecture.clear();
+				delete[] otherBin;
+				cout << "[CUDA CUBIN] " << programName << " sm_" << arch << ": " <<
+						(done ? (otherCached ? "already cached" : "compiled") : ("failed: " + otherError)) << endl;
+			}
+		}
 
 		return module;
 	} else
