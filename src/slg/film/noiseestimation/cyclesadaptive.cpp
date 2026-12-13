@@ -329,6 +329,15 @@ std::shared_ptr<const CyclesAdaptiveSampling::ActivePixelList> CyclesAdaptiveSam
 	return activeList;
 }
 
+u_int CyclesAdaptiveSampling::GetEffectivePixelSampleCap() const {
+	u_int cap = 0u;
+	if (config.capEnable && (currentSampleCap > 0u) && (currentSampleCap < kMaxSampleCap))
+		cap = currentSampleCap;
+	if (config.maxSamples > 0u)
+		cap = (cap > 0u) ? Min(cap, config.maxSamples) : config.maxSamples;
+	return cap;
+}
+
 void CyclesAdaptiveSampling::AddSample(const u_int subRegionPixelIdx, const u_int sampleIndex,
 		const Spectrum &radiance) {
 	if (subRegionPixelIdx >= subRegionPixelCount)

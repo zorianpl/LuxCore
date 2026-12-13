@@ -162,8 +162,13 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 	// GPU step G3: convergence check on the device (LUXCORE_ADAPTIVE_GPU_HOST_CHECK=1 or
 	// LUXCORE_ADAPTIVE_WINDOW>0 keep the G2 host check)
 	bool cyclesG3 = false;
+	bool gpuGateEnabled = false;
+	u_int gpuGateCap = 0u;
+	u_int gpuGateStalledBatches = 0u;
 	double cyclesMinInterval = 0.5;
 	G3DeviceBackend cyclesG3Backend;
+	adaptiveG3Active = false;
+	adaptiveGpuGateActive = false;
 	if (engine->IsCyclesAdaptiveGPUEnabled()) {
 		cyclesAdaptive = engine->GetFilm().GetOrCreateCyclesAdaptive(
 				Max(1u, engine->oclSampler->sobol.tileSize));
@@ -178,6 +183,15 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 				!(window && (std::atoi(window) > 0));
 		if (!isCUDA)
 			SLG_LOG("[CyclesAdaptive] OpenCL device: convergence check on the host (G2)");
+		adaptiveG3Active = cyclesG3;
+
+		// G3b sampler gate: default on in stop mode (G3), default off in progressive mode.
+		// Explicit LUXCORE_ADAPTIVE_GPU_GATE=0/1 overrides the default (G3 only).
+		gpuGateEnabled = cyclesG3 && !cyclesAdaptive->IsProgressive();
+		if (const char *s = std::getenv("LUXCORE_ADAPTIVE_GPU_GATE"))
+			gpuGateEnabled = cyclesG3 && (std::atoi(s) != 0);
+		adaptiveGpuGateActive = gpuGateEnabled;
+
 		if (const char *s = std::getenv("LUXCORE_ADAPTIVE_GPU_MIN_INTERVAL")) {
 			const double v = std::atof(s);
 			if (v >= 0.0)
@@ -194,13 +208,24 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 			cyclesG3Backend.avgY = [this](float &avgY) { return AdaptiveG3AvgY(avgY); };
 			cyclesG3Backend.resetAll = [this]() { return AdaptiveG3ResetAll(); };
 			cyclesG3Backend.filterAndCompact = [this](const bool filter) { return AdaptiveG3FilterAndCompact(filter); };
+
+			// Wait until LUXCORE_SORT=auto finishes timing masks before engaging the gate
+			if (gpuGateEnabled && !sortAuto) {
+				gpuGateCap = cyclesAdaptive->GetEffectivePixelSampleCap();
+				if (gpuGateCap > 0u) {
+					const u_int initGateState[4] = { adaptiveSubRegionPixelCount, adaptiveGeneration, 0u, gpuGateCap };
+					intersectionDevice->EnqueueWriteBuffer(adaptiveStateBuff, CL_TRUE, sizeof(u_int) * 4u, initGateState);
+				}
+			}
 		} else {
 			cyclesAux.resize(static_cast<size_t>(adaptiveSubRegionPixelCount) * 4u);
 			cyclesClassA.resize(adaptiveSubRegionPixelCount);
 		}
 
 		const std::string msg = std::string("[CyclesAdaptive] GPU convergence check: ") +
-				(cyclesG3 ? "device (G3)" : "host (G2)") + ", min interval " + ToString(cyclesMinInterval) + " s";
+				(cyclesG3 ? "device (G3)" : "host (G2)") +
+				", min interval " + ToString(cyclesMinInterval) + " s" +
+				", sampler gate=" + (gpuGateEnabled ? "on" : "off");
 		SLG_LOG(msg);
 		std::cerr << msg << std::endl;
 	}
@@ -295,38 +320,67 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 			// Kernels are idle here (after FinishQueue): read and reset the sample counter
 			u_int state[4];
 			intersectionDevice->EnqueueReadBuffer(adaptiveStateBuff, CL_TRUE, sizeof(u_int) * 4u, state);
-			if (state[2] > 0u) {
-				cyclesTotalSamples += state[2];
+			const u_int batchSamples = state[2];
+			bool stateDirty = false;
+			if (batchSamples > 0u) {
+				cyclesTotalSamples += batchSamples;
 				state[2] = 0u;
-				intersectionDevice->EnqueueWriteBuffer(adaptiveStateBuff, CL_TRUE, sizeof(u_int) * 4u, state);
+				stateDirty = true;
+				gpuGateStalledBatches = 0u;
+			} else if (gpuGateCap > 0u) {
+				++gpuGateStalledBatches;
 			}
 
-			// In stop mode with W1/W2 enabled, once active pixels drop below taskCount,
+			// Engage the gate right after LUXCORE_SORT=auto finishes timing masks
+			if (gpuGateEnabled && !sortAuto && (gpuGateCap == 0u)) {
+				const u_int initialCap = cyclesAdaptive->GetEffectivePixelSampleCap();
+				if (initialCap > 0u) {
+					gpuGateCap = initialCap;
+					state[3] = gpuGateCap;
+					stateDirty = true;
+				}
+			}
+
+			if (stateDirty)
+				intersectionDevice->EnqueueWriteBuffer(adaptiveStateBuff, CL_TRUE, sizeof(u_int) * 4u, state);
+
+			// In stop mode with gate or W1/W2 enabled, once active pixels drop below taskCount,
 			// bypass cyclesCheckInterval so checks run after every batch to limit tail oversampling.
 			const bool stopFastCheck = !cyclesAdaptive->IsProgressive() &&
-					((cyclesAdaptive->GetMaxSamples() > 0u) || (cyclesAdaptive->GetStopTailFrac() > 0.f)) &&
+					((gpuGateCap > 0u) || (cyclesAdaptive->GetMaxSamples() > 0u) || (cyclesAdaptive->GetStopTailFrac() > 0.f)) &&
 					(state[0] < taskCount);
+			// Deadlock guard: if the sampler gate put all tasks to MK_DONE before nextCheckSamples
+			// was reached, force a check immediately so L can be raised or rendering can finish.
+			const bool gateStalled = !sortAuto && (gpuGateCap > 0u) &&
+					((gpuGateStalledBatches >= 2u) || ((gpuGateStalledBatches >= 1u) && (state[0] < taskCount)));
 			const double now = WallClockTime();
 			if (cyclesG3) {
 				// G3: the check runs on the device; it waits while LUXCORE_SORT=auto times the masks
-				if (!sortAuto && cyclesAdaptive->IsExternalCheckDue(cyclesTotalSamples) &&
-						(stopFastCheck || (now - cyclesLastCheckTime >= cyclesCheckInterval))) {
+				if (!sortAuto && (gateStalled ||
+						(cyclesAdaptive->IsExternalCheckDue(cyclesTotalSamples) &&
+						(stopFastCheck || (now - cyclesLastCheckTime >= cyclesCheckInterval))))) {
 					u_int activeCount;
 					{
 						std::unique_lock<std::mutex> lock(*(engine->filmMutex));
 						activeCount = cyclesAdaptive->RunDeviceCheck(engine->GetFilm(), cyclesG3Backend);
 					}
 
+					gpuGateCap = gpuGateEnabled ? cyclesAdaptive->GetEffectivePixelSampleCap() : 0u;
+					gpuGateStalledBatches = 0u;
+
 					++adaptiveGeneration;
-					const u_int newState[4] = { activeCount, adaptiveGeneration, 0u, 0u };
+					const u_int newState[4] = { activeCount, adaptiveGeneration, 0u, gpuGateCap };
 					intersectionDevice->EnqueueWriteBuffer(adaptiveStateBuff, CL_TRUE, sizeof(u_int) * 4u, newState);
+					if (gpuGateEnabled && (activeCount > 0u))
+						AdaptiveG3WakeDoneTasks();
 
 					cyclesLastCheckTime = WallClockTime();
 					const double checkTime = cyclesLastCheckTime - now;
 					cyclesCheckInterval = Max(cyclesMinInterval, 20.0 * checkTime);
 					std::cerr << "[CyclesAdaptive] GPU check time: " << std::fixed << std::setprecision(2) <<
 							(checkTime * 1000.0) << "ms, next check in >= " <<
-							int(cyclesCheckInterval * 1000.0) << "ms, active=" << activeCount << std::endl;
+							int(cyclesCheckInterval * 1000.0) << "ms, active=" << activeCount <<
+							(gpuGateEnabled ? (", gateCap=" + ToString(gpuGateCap)) : std::string()) << std::endl;
 					std::cerr.unsetf(std::ios_base::floatfield);
 				}
 			} else if (cyclesAdaptive->IsExternalCheckDue(cyclesTotalSamples) &&

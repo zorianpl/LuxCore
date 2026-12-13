@@ -150,7 +150,7 @@ typedef struct {
 #define ADAPTIVE_STATE_ACTIVE_COUNT 0
 #define ADAPTIVE_STATE_GENERATION 1
 #define ADAPTIVE_STATE_SAMPLES_SINCE_CHECK 2
-#define ADAPTIVE_STATE_RESERVED 3
+#define ADAPTIVE_STATE_SAMPLE_CAP 3
 
 #define SAMPLER_ADAPTIVE_PARAM_DECL \
 		, __global const uint *adaptiveActivePixelsBuff \

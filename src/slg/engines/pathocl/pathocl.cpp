@@ -179,8 +179,25 @@ void PathOCLRenderEngine::MergeThreadFilms() {
 		GetFilm().GetDenoiser().Clear();
 
 		for (size_t i = 0; i < renderOCLThreads.size(); ++i) {
-			if (renderOCLThreads[i])
-				GetFilm().AddFilm((((PathOCLOpenCLRenderThread *)(renderOCLThreads[i]))->threadFilms[0]->GetFilm()));
+			if (renderOCLThreads[i]) {
+				PathOCLOpenCLRenderThread *t = (PathOCLOpenCLRenderThread *)(renderOCLThreads[i]);
+				Film &threadFilm = t->threadFilms[0]->GetFilm();
+				GetFilm().AddFilm(threadFilm);
+
+				// G3 writes AOV NOISE on the GPU and reads it back into threadFilm on RecvFilm();
+				// Film::AddFilm() intentionally skips channel_NOISE, so copy it here.
+				if (t->IsAdaptiveG3Active() &&
+						GetFilm().HasChannel(Film::NOISE) && GetFilm().channel_NOISE &&
+						threadFilm.HasChannel(Film::NOISE) && threadFilm.channel_NOISE &&
+						(threadFilm.GetWidth() == GetFilm().GetWidth()) &&
+						(threadFilm.GetHeight() == GetFilm().GetHeight())) {
+					const size_t pixelCount = static_cast<size_t>(GetFilm().GetWidth()) * GetFilm().GetHeight();
+					float *dst = GetFilm().channel_NOISE->GetPixels();
+					const float *src = threadFilm.channel_NOISE->GetPixels();
+					for (size_t p = 0; p < pixelCount; ++p)
+						dst[p] = src[p];
+				}
+			}
 		}
 
 		if (renderNativeThreads.size() > 0) {

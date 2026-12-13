@@ -219,6 +219,7 @@ OPENCL_FORCE_INLINE bool SobolSampler_InitNewSampleCycles(
 	}
 
 	const uint curGen = adaptiveStateBuff[ADAPTIVE_STATE_GENERATION];
+	const uint sampleCap = adaptiveStateBuff[ADAPTIVE_STATE_SAMPLE_CAP];
 	const uint bucketSize = sampler->sobol.bucketSize;
 	const uint superSampling = sampler->sobol.superSampling;
 	const uint overlapping = sampler->sobol.overlapping;
@@ -270,27 +271,70 @@ OPENCL_FORCE_INLINE bool SobolSampler_InitNewSampleCycles(
 	}
 
 	const uint subRegionWidth = filmSubRegion1 - filmSubRegion0 + 1u;
-	const uint subRegionPixelIdx = adaptiveActivePixelsBuff[pos];
+	__global uint *pixelPasses = SobolSampler_GetPassesPtr(samplerSharedData);
+	uint subRegionPixelIdx = adaptiveActivePixelsBuff[pos];
+	uint acquiredPass = 0u;
+
+	if (sampleCap == 0u) {
+		// Uncapped fast path (progressive default / gate disabled)
+#if !defined(LUXCORE_AMD_OPENCL)
+		acquiredPass = atomic_inc(&pixelPasses[subRegionPixelIdx]);
+#else
+		__global uint *pixelPass = pixelPasses + subRegionPixelIdx;
+		uint oldVal, newVal;
+		do {
+			oldVal = *pixelPass;
+			newVal = oldVal + 1u;
+		} while (atomic_cmpxchg(pixelPass, oldVal, newVal) != oldVal);
+		acquiredPass = oldVal;
+#endif
+	} else {
+		// G3b sampler gate: enforce pixelPasses < SOBOL_STARTOFFSET + sampleCap without
+		// creating gaps in the Sobol sequence when sampleCap is raised on a later check.
+		const uint maxPass = (sampleCap <= (0xffffffffu - SOBOL_STARTOFFSET)) ?
+				(SOBOL_STARTOFFSET + sampleCap) : 0xffffffffu;
+		const uint maxRetries = min(8u, activeCount);
+		const uint stride = (activeCount > maxRetries) ? ((activeCount / maxRetries) | 1u) : 1u;
+		bool acquired = false;
+
+		for (uint attempt = 0u; attempt < maxRetries; ++attempt) {
+			if (attempt > 0u) {
+				pos += stride;
+				if (pos >= activeCount)
+					pos -= activeCount;
+				subRegionPixelIdx = adaptiveActivePixelsBuff[pos];
+			}
+
+			__global uint *pixelPass = pixelPasses + subRegionPixelIdx;
+			uint oldPass = *pixelPass;
+			while (oldPass < maxPass) {
+				const uint prev = atomic_cmpxchg(pixelPass, oldPass, oldPass + 1u);
+				if (prev == oldPass) {
+					acquiredPass = oldPass;
+					acquired = true;
+					break;
+				}
+				oldPass = prev;
+			}
+			if (acquired)
+				break;
+		}
+
+		if (!acquired) {
+			sample->pixelOffset = pixelOffset;
+			sample->passOffset = passOffset;
+			sample->rngGeneratorSeed.s3 = 0u;
+			return false;
+		}
+	}
+
 	const uint subRegionPixelX = subRegionPixelIdx % subRegionWidth;
 	const uint subRegionPixelY = subRegionPixelIdx / subRegionWidth;
 
 	const uint pixelX = filmSubRegion0 + subRegionPixelX;
 	const uint pixelY = filmSubRegion2 + subRegionPixelY;
 
-	// Per-pixel monotonic Sobol pass index (safe for multiple threads hitting the same active pixel)
-#if !defined(LUXCORE_AMD_OPENCL)
-	__global uint *pixelPasses = SobolSampler_GetPassesPtr(samplerSharedData);
-	sample->pass = atomic_inc(&pixelPasses[subRegionPixelIdx]);
-#else
-	__global uint *pixelPass = SobolSampler_GetPassesPtr(samplerSharedData) + subRegionPixelIdx;
-	uint oldVal, newVal;
-	do {
-		oldVal = *pixelPass;
-		newVal = oldVal + 1u;
-	} while (atomic_cmpxchg(pixelPass, oldVal, newVal) != oldVal);
-	sample->pass = oldVal;
-#endif
-
+	sample->pass = acquiredPass;
 	sample->rngGeneratorSeed.s2 = subRegionPixelIdx;
 	sample->rngGeneratorSeed.s3 = 1u;
 

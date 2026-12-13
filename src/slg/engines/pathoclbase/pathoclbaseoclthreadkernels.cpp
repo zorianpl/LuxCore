@@ -324,6 +324,7 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 		CompileKernel(intersectionDevice, program, &adaptiveResetAllKernel, &adaptiveResetAllWorkGroupSize, "Adaptive_ResetAll");
 		CompileKernel(intersectionDevice, program, &adaptiveFilterKernel, &adaptiveFilterWorkGroupSize, "Adaptive_Filter");
 		CompileKernel(intersectionDevice, program, &adaptiveCompactKernel, &adaptiveCompactWorkGroupSize, "Adaptive_Compact");
+		CompileKernel(intersectionDevice, program, &adaptiveWakeDoneKernel, &adaptiveWakeDoneWorkGroupSize, "Adaptive_WakeDoneTasks");
 	} else {
 		delete adaptiveClearKernel;
 		adaptiveClearKernel = nullptr;
@@ -337,6 +338,8 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 		adaptiveFilterKernel = nullptr;
 		delete adaptiveCompactKernel;
 		adaptiveCompactKernel = nullptr;
+		delete adaptiveWakeDoneKernel;
+		adaptiveWakeDoneKernel = nullptr;
 	}
 
 	// Init kernel
@@ -684,6 +687,9 @@ void PathOCLBaseOCLRenderThread::AdaptiveG3Pass(const float effectiveThreshold, 
 	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, adaptiveCappedBuff);
 	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, adaptiveMaskBuff);
 	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, adaptiveCountersBuff);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++,
+			adaptiveGpuGateActive ? samplerSharedDataBuff : nullptr);
+	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, threadFilms[0]->channel_NOISE_Buff);
 	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, effectiveThreshold);
 	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, exposureScale);
 	intersectionDevice->SetKernelArg(adaptiveConvergenceKernel, argIndex++, minSamples);
@@ -735,13 +741,21 @@ u_int PathOCLBaseOCLRenderThread::AdaptiveG3FilterAndCompact(const bool filter) 
 		finalMask = adaptiveMask2Buff;
 	}
 
+	const Film &film = threadFilms[0]->GetFilm();
+	const u_int *subRegion = film.GetSubRegion();
 	u_int argIndex = 0;
 	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, adaptiveSubRegionPixelCount);
+	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, adaptiveSubRegionWidth);
+	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, film.GetWidth());
+	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, subRegion[0]);
+	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, subRegion[2]);
 	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, adaptiveMortonOrderBuff);
 	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, finalMask);
 	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, adaptiveAuxBuff);
 	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, adaptiveCountersBuff);
 	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++, adaptiveActivePixelsBuff);
+	intersectionDevice->SetKernelArg(adaptiveCompactKernel, argIndex++,
+			filter ? threadFilms[0]->channel_NOISE_Buff : nullptr);
 	intersectionDevice->EnqueueKernel(adaptiveCompactKernel,
 			HardwareDeviceRange(AdaptiveG3Range(adaptiveCompactWorkGroupSize)),
 			HardwareDeviceRange(Max<size_t>(1, adaptiveCompactWorkGroupSize)));
@@ -749,6 +763,20 @@ u_int PathOCLBaseOCLRenderThread::AdaptiveG3FilterAndCompact(const bool filter) 
 	u_int all[8];
 	intersectionDevice->EnqueueReadBuffer(adaptiveCountersBuff, CL_TRUE, sizeof(u_int) * 8u, all);
 	return all[4];
+}
+
+void PathOCLBaseOCLRenderThread::AdaptiveG3WakeDoneTasks() {
+	if (!adaptiveWakeDoneKernel)
+		return;
+
+	const u_int taskCount = renderEngine->taskCount;
+	const u_int wgSize = Max<u_int>(1u, static_cast<u_int>(adaptiveWakeDoneWorkGroupSize));
+	u_int argIndex = 0;
+	intersectionDevice->SetKernelArg(adaptiveWakeDoneKernel, argIndex++, taskCount);
+	intersectionDevice->SetKernelArg(adaptiveWakeDoneKernel, argIndex++, tasksStateBuff);
+	intersectionDevice->EnqueueKernel(adaptiveWakeDoneKernel,
+			HardwareDeviceRange(RoundUp<u_int>(taskCount, wgSize)),
+			HardwareDeviceRange(wgSize));
 }
 
 // LUXCORE_SORT=auto: parse the candidate list ("0,53,63") and the optional timing settings

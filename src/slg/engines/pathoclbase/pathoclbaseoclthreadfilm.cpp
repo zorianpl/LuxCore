@@ -823,14 +823,24 @@ void PathOCLBaseOCLRenderThread::ThreadFilm::RecvFilm(HardwareIntersectionDevice
 			film->channel_AVG_SHADING_NORMAL->GetPixels());
 	}
 	if (channel_NOISE_Buff) {
-		// This may look wrong but NOISE channel is compute by the engine
-		// film noise estimation on the CPU so I write instead of read (to
-		// synchronize the content).
-		intersectionDevice->EnqueueWriteBuffer(
-			channel_NOISE_Buff,
-			CL_FALSE,
-			channel_NOISE_Buff->GetSize(),
-			engineFilm->channel_NOISE->GetPixels());
+		if (renderThread->IsAdaptiveG3Active()) {
+			// G3 writes the per-pixel NOISE diagnostic map on the GPU; read it back only
+			// during periodic RecvFilm() and at render end (zero per-check transfer).
+			intersectionDevice->EnqueueReadBuffer(
+				channel_NOISE_Buff,
+				CL_FALSE,
+				channel_NOISE_Buff->GetSize(),
+				film->channel_NOISE->GetPixels());
+		} else {
+			// This may look wrong but NOISE channel is compute by the engine
+			// film noise estimation on the CPU so I write instead of read (to
+			// synchronize the content).
+			intersectionDevice->EnqueueWriteBuffer(
+				channel_NOISE_Buff,
+				CL_FALSE,
+				channel_NOISE_Buff->GetSize(),
+				engineFilm->channel_NOISE->GetPixels());
+		}
 	}
 	if (channel_USER_IMPORTANCE_Buff) {
 		// This may look wrong but USER_IMPORTANCE channel is like NOISE channel

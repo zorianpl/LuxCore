@@ -64,6 +64,8 @@ public:
 	virtual bool HasDone() const;
 	virtual void WaitForDone() const;
 
+	bool IsAdaptiveG3Active() const { return adaptiveG3Active; }
+
 	friend class PathOCLBaseRenderEngine;
 
 	class ThreadFilm {
@@ -183,6 +185,7 @@ protected:
 	bool AdaptiveG3AvgY(float &avgY);
 	u_int AdaptiveG3ResetAll();
 	u_int AdaptiveG3FilterAndCompact(const bool filter);
+	void AdaptiveG3WakeDoneTasks();
 	u_int AdaptiveG3SetFilmArgs(luxrays::HardwareDeviceKernel *kernel, u_int argIndex);
 	void AdaptiveG3ClearCounters();
 	u_int AdaptiveG3Range(const size_t wgSize) const;
@@ -289,6 +292,8 @@ protected:
 	u_int adaptiveSubRegionWidth, adaptiveSubRegionHeight;
 	u_int adaptiveSubRegionPixelCount;
 	u_int adaptiveGeneration;
+	bool adaptiveG3Active;
+	bool adaptiveGpuGateActive;
 
 	u_int initKernelArgsCount;
 	std::string kernelsParameters;
@@ -352,6 +357,8 @@ protected:
 	size_t adaptiveFilterWorkGroupSize;
 	luxrays::HardwareDeviceKernel *adaptiveCompactKernel;
 	size_t adaptiveCompactWorkGroupSize;
+	luxrays::HardwareDeviceKernel *adaptiveWakeDoneKernel;
+	size_t adaptiveWakeDoneWorkGroupSize;
 
 	slg::ocl::pathoclbase::GPUTaskStats *gpuTaskStats;
 

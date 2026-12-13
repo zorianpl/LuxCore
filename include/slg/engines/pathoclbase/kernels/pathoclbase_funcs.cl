@@ -792,6 +792,8 @@ __kernel void Adaptive_ConvergenceCheck(
 		__global uchar *adaptiveCappedBuff,
 		__global uchar *adaptiveMaskBuff,
 		__global uint *adaptiveCountersBuff,
+		__global void *samplerSharedDataBuff,
+		__global float *filmNoise,
 		const float effectiveThreshold,
 		const float exposureScale,
 		const uint minSamples,
@@ -800,6 +802,7 @@ __kernel void Adaptive_ConvergenceCheck(
 		const uint resetConverged) {
 	const uint gid = ADAPTIVE_GID;
 	const uint count = subRegionWidth * subRegionHeight;
+	const float invEffThreshold = (effectiveThreshold > 0.f) ? (1.f / effectiveThreshold) : 0.f;
 
 	bool isActive = false;
 	bool isUnconverged = false;
@@ -815,16 +818,31 @@ __kernel void Adaptive_ConvergenceCheck(
 		float n;
 		const float3 sum = Adaptive_GetRadianceSum(filmIdx, &n, g0, g1, g2, g3, g4, g5, g6, g7);
 
-		if ((maxSamples > 0u) && (n >= (float)maxSamples)) {
+		// When the G3b sampler gate is enabled (samplerSharedDataBuff != nullptr), count started
+		// Sobol passes as well so NaN-dropped or in-flight samples cannot deadlock sampleCap/maxSamples.
+		float effN = n;
+		if (samplerSharedDataBuff) {
+			const uint startedPasses = SobolSampler_GetPassesPtr(
+					(__global SobolSamplerSharedData *)samplerSharedDataBuff)[gid];
+			if (startedPasses > SOBOL_STARTOFFSET)
+				effN = fmax(n, (float)(startedPasses - SOBOL_STARTOFFSET));
+		}
+
+		if ((maxSamples > 0u) && (effN >= (float)maxSamples)) {
 			// Hard per-pixel sample limit: permanently done
 			adaptiveAuxBuff[base + 3u] = 1.f;
 			adaptiveCappedBuff[gid] = 2;
 			isSaturated = true;
+			if (filmNoise)
+				filmNoise[filmIdx] = 0.f;
 		} else if (!resetConverged && (adaptiveAuxBuff[base + 3u] != 0.f)) {
 			adaptiveCappedBuff[gid] = 0;
+			if (filmNoise)
+				filmNoise[filmIdx] = 0.f;
 		} else {
 			const uint nA = adaptiveClassACountBuff[gid];
 			bool converged = false;
+			float diagNoise = INFINITY;
 			if ((n >= (float)minSamples) && (nA > 0u) && ((float)nA < n)) {
 				const float invN = 1.f / n;
 				const float invNA = 1.f / (float)nA;
@@ -842,7 +860,9 @@ __kernel void Adaptive_ConvergenceCheck(
 				const float errorNorm = (intensity < 1.f) ? sqrt(fmax(0.f, intensity)) : intensity;
 				const float error = errorDiff / (0.0001f + errorNorm);
 
-				converged = !isnan(error) && !isinf(error) && (error < effectiveThreshold);
+				const bool finiteErr = !isnan(error) && !isinf(error);
+				converged = finiteErr && (error < effectiveThreshold);
+				diagNoise = converged ? 0.f : (finiteErr ? (error * invEffThreshold) : INFINITY);
 			}
 
 			adaptiveAuxBuff[base + 3u] = converged ? 1.f : 0.f;
@@ -850,10 +870,12 @@ __kernel void Adaptive_ConvergenceCheck(
 				adaptiveCappedBuff[gid] = 0;
 			else {
 				isUnconverged = true;
-				isCapped = (sampleCap > 0u) && (n >= (float)sampleCap);
+				isCapped = (sampleCap > 0u) && (effN >= (float)sampleCap);
 				isActive = !isCapped;
 				adaptiveCappedBuff[gid] = isCapped ? 1 : 0;
 			}
+			if (filmNoise)
+				filmNoise[filmIdx] = diagNoise;
 		}
 
 		adaptiveMaskBuff[gid] = isActive ? 1 : 0;
@@ -923,19 +945,32 @@ __kernel void Adaptive_Filter(
 // and clears the converged flag of the pixels reactivated by the filter.
 __kernel void Adaptive_Compact(
 		const uint count,
+		const uint subRegionWidth,
+		const uint filmWidth,
+		const uint filmSubRegion0,
+		const uint filmSubRegion2,
 		__global const uint *adaptiveMortonOrderBuff,
 		__global const uchar *adaptiveFinalMaskBuff,
 		__global float *adaptiveAuxBuff,
 		__global uint *adaptiveCountersBuff,
-		__global uint *adaptiveActivePixelsBuff) {
+		__global uint *adaptiveActivePixelsBuff,
+		__global float *filmNoise) {
 	const uint gid = ADAPTIVE_GID;
 	uint pxIdx = 0u;
 	bool isActive = false;
 	if (gid < count) {
 		pxIdx = adaptiveMortonOrderBuff[gid];
 		isActive = (adaptiveFinalMaskBuff[pxIdx] != 0);
-		if (isActive)
+		if (isActive) {
 			adaptiveAuxBuff[(size_t)pxIdx * 4u + 3u] = 0.f;
+			if (filmNoise) {
+				const uint sx = pxIdx % subRegionWidth;
+				const uint sy = pxIdx / subRegionWidth;
+				const uint filmIdx = (filmSubRegion0 + sx) + (filmSubRegion2 + sy) * filmWidth;
+				if (filmNoise[filmIdx] == 0.f)
+					filmNoise[filmIdx] = 1.f;
+			}
+		}
 	}
 
 #if defined(LUXRAYS_CUDA_DEVICE)
@@ -953,6 +988,18 @@ __kernel void Adaptive_Compact(
 	if (isActive)
 		adaptiveActivePixelsBuff[atomic_inc(&adaptiveCountersBuff[ADAPTIVE_CNT_COMPACT])] = pxIdx;
 #endif
+}
+
+// G3b: wakes tasks put into MK_DONE by the per-pixel sampleCap sampler gate once a
+// convergence check updates the active pixel list or raises sampleCap.
+__kernel void Adaptive_WakeDoneTasks(
+		const uint taskCount,
+		__global GPUTaskState *tasksState) {
+	const uint gid = ADAPTIVE_GID;
+	if (gid >= taskCount)
+		return;
+	if (tasksState[gid].state == MK_DONE)
+		tasksState[gid].state = MK_NEXT_SAMPLE;
 }
 #endif
 // vim: autoindent noexpandtab tabstop=4 shiftwidth=4

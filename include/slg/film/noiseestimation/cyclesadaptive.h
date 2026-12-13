@@ -159,6 +159,7 @@ public:
 	bool IsConverged() const { return fullyConverged.load(std::memory_order_acquire); }
 	u_int GetMaxSamples() const { return config.maxSamples; }
 	float GetStopTailFrac() const { return config.stopTailFrac; }
+	u_int GetEffectivePixelSampleCap() const;
 
 private:
 	struct PassCounts {

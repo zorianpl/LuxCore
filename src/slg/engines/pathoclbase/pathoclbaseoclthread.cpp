@@ -126,6 +126,8 @@ PathOCLBaseOCLRenderThread::PathOCLBaseOCLRenderThread(const u_int index,
 	adaptiveSubRegionHeight = 0u;
 	adaptiveSubRegionPixelCount = 0u;
 	adaptiveGeneration = 0u;
+	adaptiveG3Active = false;
+	adaptiveGpuGateActive = false;
 
 	// OpenCL kernels
 	initSeedKernel = nullptr;
@@ -152,6 +154,8 @@ PathOCLBaseOCLRenderThread::PathOCLBaseOCLRenderThread(const u_int index,
 	adaptiveFilterWorkGroupSize = 0;
 	adaptiveCompactKernel = nullptr;
 	adaptiveCompactWorkGroupSize = 0;
+	adaptiveWakeDoneKernel = nullptr;
+	adaptiveWakeDoneWorkGroupSize = 0;
 	for (u_int i = 0; i < 6; ++i) {
 		sortKernel_HIST[i] = nullptr;
 		sortKernel_SCATTER[i] = nullptr;
@@ -205,6 +209,7 @@ PathOCLBaseOCLRenderThread::~PathOCLBaseOCLRenderThread() {
 	delete adaptiveResetAllKernel;
 	delete adaptiveFilterKernel;
 	delete adaptiveCompactKernel;
+	delete adaptiveWakeDoneKernel;
 	for (u_int i = 0; i < 6; ++i) {
 		delete sortKernel_HIST[i];
 		delete sortKernel_SCATTER[i];
