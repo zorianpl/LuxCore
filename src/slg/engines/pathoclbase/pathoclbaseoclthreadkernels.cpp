@@ -381,7 +381,11 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 	// Test option LUXCORE_SORT (CUDA only, performance measurements): the kernels
 	// exist only when the program was compiled with -DSLG_SORT_MODE
 	if (std::getenv("LUXCORE_SORT") && (intersectionDevice->GetDeviceDesc()->GetType() & DEVICE_TYPE_CUDA_ALL)) {
-		if (renderEngine->taskCount > 4194304u) {
+		if (renderEngine->GetType() != PATHOCL) {
+			// TILEPATHOCL and RTPATHOCL never call SortAutoUpdate() and RTPATHOCL changes
+			// the task count with the film size: keep them on the unsorted path
+			SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort disabled: only PATHOCL is supported");
+		} else if (renderEngine->taskCount > 4194304u) {
 			SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Path sort disabled: task count above 4194304");
 		} else {
 			static const char *sortNames[6] = { "GENERATE_NEXT_VERTEX_RAY", "RT_NEXT_VERTEX",

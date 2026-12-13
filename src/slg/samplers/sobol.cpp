@@ -372,6 +372,8 @@ void SobolSampler::RequestSamples(const SampleType smplType, const u_int size) {
 	// Enable Cycles-style adaptive sampling only for CPU PATHCPU eye sampling
 	// (LUXCORE_ADAPTIVE_MODE=cycles, adaptiveStrength > 0, and sampler film == engine film).
 	// In default legacy mode cyclesAdaptive remains nullptr and all hot paths are unchanged.
+	// The convergence check reads only RADIANCE_PER_PIXEL_NORMALIZED, so it stays off when
+	// the film also gets light path splats (BIDIRCPU, PATHCPU hybrid back/forward).
 	cyclesAdaptive = nullptr;
 	cyclesActiveList.reset();
 	cyclesActiveGen = 0u;
@@ -380,7 +382,8 @@ void SobolSampler::RequestSamples(const SampleType smplType, const u_int size) {
 	hasValidCyclesSample = false;
 	if (CyclesAdaptiveSampling::IsCyclesModeEnabled() &&
 			imageSamplesEnable && film && (adaptiveStrength > 0.f) &&
-			(smplType != SCREEN_NORMALIZED_ONLY) && (smplType != ONLY_AOV_SAMPLE) &&
+			(smplType == PIXEL_NORMALIZED_ONLY) &&
+			!GetFilm().HasChannel(Film::RADIANCE_PER_SCREEN_NORMALIZED) &&
 			sharedData && sharedData->HasEngineFilm() &&
 			(std::addressof(GetFilm()) == std::addressof(sharedData->GetEngineFilm()))) {
 		cyclesAdaptive = GetFilm().GetOrCreateCyclesAdaptive(tileSize);

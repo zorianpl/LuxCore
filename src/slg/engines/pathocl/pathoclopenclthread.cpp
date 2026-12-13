@@ -170,9 +170,14 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 
 		const char *hostCheck = std::getenv("LUXCORE_ADAPTIVE_GPU_HOST_CHECK");
 		const char *window = std::getenv("LUXCORE_ADAPTIVE_WINDOW");
-		cyclesG3 = IsAdaptiveG3Available() &&
+		// G3 only on CUDA: the OpenCL kernels have no warp/work-group reduction for the
+		// shared counters and the float sum, so every thread hits the same address
+		const bool isCUDA = (intersectionDevice->GetDeviceDesc()->GetType() & DEVICE_TYPE_CUDA_ALL) != 0;
+		cyclesG3 = isCUDA && IsAdaptiveG3Available() &&
 				!(hostCheck && (std::atoi(hostCheck) != 0)) &&
 				!(window && (std::atoi(window) > 0));
+		if (!isCUDA)
+			SLG_LOG("[CyclesAdaptive] OpenCL device: convergence check on the host (G2)");
 		if (const char *s = std::getenv("LUXCORE_ADAPTIVE_GPU_MIN_INTERVAL")) {
 			const double v = std::atof(s);
 			if (v >= 0.0)

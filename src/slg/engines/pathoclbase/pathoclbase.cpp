@@ -40,6 +40,7 @@
 #include "slg/renderconfig.h"
 #include "slg/film/filters/filter.h"
 #include "slg/film/noiseestimation/cyclesadaptive.h"
+#include "slg/film/imagepipeline/imagepipeline.h"
 #include "slg/scene/scene.h"
 
 #include "luxcore/cfg.h"
@@ -294,6 +295,19 @@ bool PathOCLBaseRenderEngine::HasCachedKernels(const RenderConfig &renderConfig)
 	return std::filesystem::exists(filePath);
 }
 
+// True when every radiance group of the first image pipeline has the same scale
+// (the GPU convergence check sums the groups with weight 1)
+static bool HasUniformRadianceScales(const Film &film) {
+	if (film.GetImagePipelineCount() == 0u)
+		return true;
+	const vector<RadianceChannelScale> &scales = film.GetImagePipeline(0u)->radianceChannelScales;
+	for (size_t i = 1; i < scales.size(); ++i) {
+		if (scales[i].GetScale() != scales[0].GetScale())
+			return false;
+	}
+	return true;
+}
+
 void PathOCLBaseRenderEngine::StartLockLess() {
 	auto& cfg = renderConfig.GetConfig();
 
@@ -318,6 +332,12 @@ void PathOCLBaseRenderEngine::StartLockLess() {
 			disableReason = "requires single GPU device (found " + ToString(oclRenderThreadCount) + ")";
 		else if (nativeRenderThreadCount > 0)
 			disableReason = "hybrid CPU+GPU rendering not supported yet";
+		else if (startFilm)
+			// The per-pixel class A buffers are not saved in the render state
+			disableReason = "resumed rendering not supported yet";
+		else if (!HasUniformRadianceScales(GetFilm()))
+			// The device sums the light groups with weight 1 (the CPU sampler applies the scales)
+			disableReason = "light groups with different scales not supported yet";
 
 		if (disableReason.empty()) {
 			cyclesAdaptiveGPUEnabled = true;
