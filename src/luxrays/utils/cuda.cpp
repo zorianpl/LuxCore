@@ -60,12 +60,26 @@ static string GetCuda10Architecture() {
 	return to_string(major) + to_string(minor);
 }
 
+// Test option: LUXCORE_CUDA_CUBIN=1 compiles the render kernels with NVRTC directly
+// to the device machine code (CUBIN, --gpu-architecture=sm_XX) instead of PTX. The
+// kernel cache then stores ready machine code and the driver has no PTX JIT step
+// at load time (it does not depend on the driver JIT cache either). Falls back to
+// PTX if NVRTC can not do it (older NVRTC library or unknown architecture).
+static bool UseCubin() {
+	static const bool enabled = []() {
+		const char *env = getenv("LUXCORE_CUDA_CUBIN");
+		return env && (string(env) == "1");
+	}();
+
+	return enabled && nvrtcGetCUBINSize && nvrtcGetCUBIN;
+}
+
 //------------------------------------------------------------------------------
 // cudaKernelCache
 //------------------------------------------------------------------------------
 
 bool cudaKernelCache::ForcedCompilePTX(const vector<string> &kernelsParameters, const string &kernelSource,
-		 const string &programName, char **ptx, size_t *ptxSize, string *error) {
+		 const string &programName, char **ptx, size_t *ptxSize, string *error, const bool cubin) {
 	if (error)
 		*error = "";
 
@@ -77,7 +91,8 @@ bool cudaKernelCache::ForcedCompilePTX(const vector<string> &kernelsParameters, 
 	//cudaOpts.push_back("--disable-warnings");
        
         // Set target architecture, based on current device's capability
-        string targetArch = "--gpu-architecture=compute_" + GetCuda10Architecture();
+        // (real architecture sm_XX for CUBIN output, virtual compute_XX for PTX)
+        string targetArch = (cubin ? "--gpu-architecture=sm_" : "--gpu-architecture=compute_") + GetCuda10Architecture();
         cudaOpts.push_back(targetArch.c_str());
 
 	// To display warning numbers
@@ -129,10 +144,17 @@ bool cudaKernelCache::ForcedCompilePTX(const vector<string> &kernelsParameters, 
 	if (compilationResult != NVRTC_SUCCESS)
 		return false;
 
-	// Obtain PTX from the program.
-	CHECK_NVRTC_ERROR(nvrtcGetPTXSize(prog, ptxSize));
-	*ptx = new char[*ptxSize];
-	CHECK_NVRTC_ERROR(nvrtcGetPTX(prog, *ptx));
+	if (cubin) {
+		// Obtain the device machine code from the program
+		CHECK_NVRTC_ERROR(nvrtcGetCUBINSize(prog, ptxSize));
+		*ptx = new char[*ptxSize];
+		CHECK_NVRTC_ERROR(nvrtcGetCUBIN(prog, *ptx));
+	} else {
+		// Obtain PTX from the program.
+		CHECK_NVRTC_ERROR(nvrtcGetPTXSize(prog, ptxSize));
+		*ptx = new char[*ptxSize];
+		CHECK_NVRTC_ERROR(nvrtcGetPTX(prog, *ptx));
+	}
 
 	CHECK_NVRTC_ERROR(nvrtcDestroyProgram(&prog));
 
@@ -159,7 +181,7 @@ cudaKernelPersistentCache::~cudaKernelPersistentCache() {
 
 bool cudaKernelPersistentCache::CompilePTX(const vector<string> &kernelsParameters,
 		const string &kernelSource, const string &programName,
-		char **ptx, size_t *ptxSize, bool *cached, string *error) {
+		char **ptx, size_t *ptxSize, bool *cached, string *error, const bool cubin) {
 	if (error)
 		*error = "";
 
@@ -169,7 +191,7 @@ bool cudaKernelPersistentCache::CompilePTX(const vector<string> &kernelsParamete
 			oclKernelPersistentCache::HashString(oclKernelPersistentCache::ToOptsString(kernelsParameters))
 			+ "-" +
 			oclKernelPersistentCache::HashString(kernelSource) +
-                        "_compute_" + GetCuda10Architecture() + ".ptx";
+                        (cubin ? ("_sm_" + GetCuda10Architecture() + ".cubin") : ("_compute_" + GetCuda10Architecture() + ".ptx"));
 	const std::filesystem::path dirPath = GetCacheDir(appName);
 	const std::filesystem::path filePath = dirPath / kernelName;
 	const string fileName = filePath.generic_string();
@@ -179,7 +201,7 @@ bool cudaKernelPersistentCache::CompilePTX(const vector<string> &kernelsParamete
 		// It isn't available, compile the source
 
 		// Create the file only if the binaries include something
-		if (ForcedCompilePTX(kernelsParameters, kernelSource, programName, ptx, ptxSize, error)) {
+		if (ForcedCompilePTX(kernelsParameters, kernelSource, programName, ptx, ptxSize, error, cubin)) {
 			// Add the kernel to the cache
 			std::filesystem::create_directories(dirPath);
 
@@ -238,7 +260,7 @@ bool cudaKernelPersistentCache::CompilePTX(const vector<string> &kernelsParamete
 			if (hashBin != oclKernelPersistentCache::HashBin(*ptx, *ptxSize)) {
 				// Something wrong in the file, remove the file and retry
 				std::filesystem::remove(filePath);
-				return CompilePTX(kernelsParameters, kernelSource, programName, ptx, ptxSize, cached, error);
+				return CompilePTX(kernelsParameters, kernelSource, programName, ptx, ptxSize, cached, error, cubin);
 			} else {
 				*cached = true;
 
@@ -247,7 +269,7 @@ bool cudaKernelPersistentCache::CompilePTX(const vector<string> &kernelsParamete
 		} else {
 			// Something wrong in the file, remove the file and retry
 			std::filesystem::remove(filePath);
-			return CompilePTX(kernelsParameters, kernelSource, programName, ptx, ptxSize, cached, error);
+			return CompilePTX(kernelsParameters, kernelSource, programName, ptx, ptxSize, cached, error, cubin);
 		}
 	}
 }
@@ -257,7 +279,9 @@ CUmodule cudaKernelPersistentCache::Compile(const vector<string> &kernelsParamet
 		bool *cached, string *error) {
 	char *ptx;
 	size_t ptxSize;
-	if (CompilePTX(kernelsParameters, kernelSource, programName, &ptx, &ptxSize, cached, error)) {
+	// CUBIN first (if enabled), PTX as fallback
+	if ((UseCubin() && CompilePTX(kernelsParameters, kernelSource, programName, &ptx, &ptxSize, cached, error, true)) ||
+			CompilePTX(kernelsParameters, kernelSource, programName, &ptx, &ptxSize, cached, error)) {
 		CUmodule module;
 		CHECK_CUDA_ERROR(cuModuleLoadDataEx(&module, ptx, 0, 0, 0));
 
