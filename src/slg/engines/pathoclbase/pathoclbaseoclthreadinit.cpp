@@ -18,6 +18,7 @@
 
 #if !defined(LUXRAYS_DISABLE_OPENCL)
 
+#include <cstdlib>
 #include <iostream>
 #include <vector>
 
@@ -412,6 +413,15 @@ void PathOCLBaseOCLRenderThread::InitSamplerSharedDataBuffer() {
 		slg::ocl::SobolSamplerSharedData *sssd = (slg::ocl::SobolSamplerSharedData *)buffer;
 
 		sssd->seedBase = renderEngine->seedBase;
+		// Test option LUXCORE_DEVICE_SEED=1: a different Sobol seed for each device. With the
+		// same seed and the same start pass, every device renders the same samples.
+		// Shared multi-GPU adaptive (LUXCORE_ADAPTIVE_MULTIGPU=1) always uses a seed per device
+		const bool deviceSeed = (std::getenv("LUXCORE_DEVICE_SEED") && (std::atoi(std::getenv("LUXCORE_DEVICE_SEED")) != 0)) ||
+				(renderEngine->IsCyclesAdaptiveGPUEnabled() && (renderEngine->oclRenderThreadCount > 1));
+		if (deviceSeed) {
+			sssd->seedBase = renderEngine->seedBase + threadIndex * 0x9E3779B9u;
+			SLG_LOG("[PathOCLBaseRenderThread::" << threadIndex << "] Device Sobol seed: " << sssd->seedBase);
+		}
 		sssd->bucketIndex = 0;
 		sssd->filmRegionPixelCount = filmRegionPixelCount;
 

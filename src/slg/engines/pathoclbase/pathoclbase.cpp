@@ -328,7 +328,8 @@ void PathOCLBaseRenderEngine::StartLockLess() {
 			disableReason = "unsupported sampler (only SOBOL)";
 		else if (oclSampler->sobol.adaptiveStrength <= 0.f)
 			disableReason = "adaptive.strength == 0";
-		else if (oclRenderThreadCount != 1)
+		else if ((oclRenderThreadCount != 1) &&
+				!(std::getenv("LUXCORE_ADAPTIVE_MULTIGPU") && (std::atoi(std::getenv("LUXCORE_ADAPTIVE_MULTIGPU")) != 0)))
 			disableReason = "requires single GPU device (found " + ToString(oclRenderThreadCount) + ")";
 		else if (nativeRenderThreadCount > 0)
 			disableReason = "hybrid CPU+GPU rendering not supported yet";

@@ -22,7 +22,12 @@
 #include <functional>
 #if !defined(LUXRAYS_DISABLE_OPENCL)
 
+#include <mutex>
+#include <vector>
+#include <memory>
+
 #include "slg/engines/pathoclbase/pathoclbase.h"
+#include "slg/film/noiseestimation/cyclesadaptive.h"
 
 namespace slg {
 
@@ -45,6 +50,13 @@ public:
 protected:
 	virtual void GetThreadFilmSize(u_int *filmWidth, u_int *filmHeight, u_int *filmSubRegion);
 	virtual void RenderThreadImpl(std::stop_token stop_token);
+
+	// Test option LUXCORE_ADAPTIVE_MULTIGPU=1 (shared adaptive state for several GPUs)
+	uint64_t MultiGPUTotal(const uint64_t mine);
+	std::shared_ptr<const CyclesAdaptiveSampling::ActivePixelList> MultiGPUCheck(
+			CyclesAdaptiveSampling *cyclesAdaptive, const std::vector<const float *> &groups,
+			const std::vector<float> &aux, const std::vector<u_int> &classA, u_int &myGen);
+	bool MultiGPUFollow(u_int &myGen);
 };
 
 //------------------------------------------------------------------------------
@@ -121,6 +133,21 @@ protected:
 	std::shared_ptr<SamplerSharedData> eyeSamplerSharedData;
 
 	bool hasStartFilm, allRenderingThreadsStarted;
+
+	// Test option LUXCORE_ADAPTIVE_MULTIGPU=1: one Cycles-style adaptive state shared by
+	// several GPUs (host check, G2). Every device leaves its last read-back here; the check
+	// runs on the sum and all devices follow the same active pixel list.
+	struct CyclesMultiGPU {
+		std::mutex mtx;
+		std::vector<std::vector<float> > aux;
+		std::vector<std::vector<u_int> > classA;
+		std::vector<std::vector<std::vector<float> > > groups;
+		std::vector<uint64_t> totalSamples;
+		std::vector<bool> hasData;
+		std::shared_ptr<const CyclesAdaptiveSampling::ActivePixelList> active;
+		u_int generation = 0;
+	};
+	CyclesMultiGPU cyclesMulti;
 };
 
 }

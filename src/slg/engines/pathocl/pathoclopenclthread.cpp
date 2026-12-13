@@ -104,6 +104,104 @@ public:
 };
 }
 
+//------------------------------------------------------------------------------
+// Test option LUXCORE_ADAPTIVE_MULTIGPU=1: one adaptive state for several GPUs
+//------------------------------------------------------------------------------
+
+// Sum of the samples of all devices (the shared check schedule counts all of them)
+uint64_t PathOCLOpenCLRenderThread::MultiGPUTotal(const uint64_t mine) {
+	PathOCLRenderEngine *engine = (PathOCLRenderEngine *)renderEngine;
+	PathOCLRenderEngine::CyclesMultiGPU &m = engine->cyclesMulti;
+	std::unique_lock<std::mutex> lock(m.mtx);
+	if (m.totalSamples.size() < engine->oclRenderThreadCount)
+		m.totalSamples.resize(engine->oclRenderThreadCount, 0u);
+	m.totalSamples[threadIndex] = mine;
+	uint64_t sum = 0u;
+	for (const uint64_t t : m.totalSamples)
+		sum += t;
+	return sum;
+}
+
+// Runs the convergence check on the sum of the last read-back of every device
+std::shared_ptr<const CyclesAdaptiveSampling::ActivePixelList> PathOCLOpenCLRenderThread::MultiGPUCheck(
+		CyclesAdaptiveSampling *cyclesAdaptive, const std::vector<const float *> &groups,
+		const std::vector<float> &aux, const std::vector<u_int> &classA, u_int &myGen) {
+	PathOCLRenderEngine *engine = (PathOCLRenderEngine *)renderEngine;
+	PathOCLRenderEngine::CyclesMultiGPU &m = engine->cyclesMulti;
+	Film &threadFilm = threadFilms[0]->GetFilm();
+	const size_t filmPixels = static_cast<size_t>(threadFilm.GetWidth()) * threadFilm.GetHeight();
+	const u_int devCount = engine->oclRenderThreadCount;
+
+	std::unique_lock<std::mutex> lock(m.mtx);
+	if (m.aux.size() < devCount) {
+		m.aux.resize(devCount);
+		m.classA.resize(devCount);
+		m.groups.resize(devCount);
+		m.hasData.resize(devCount, false);
+	}
+	// This device's snapshot
+	m.aux[threadIndex] = aux;
+	m.classA[threadIndex] = classA;
+	m.groups[threadIndex].resize(groups.size());
+	for (size_t g = 0; g < groups.size(); ++g)
+		m.groups[threadIndex][g].assign(groups[g], groups[g] + filmPixels * 4u);
+	m.hasData[threadIndex] = true;
+
+	// Sum of all snapshots
+	std::vector<float> auxSum(aux.size(), 0.f);
+	std::vector<u_int> classASum(classA.size(), 0u);
+	std::vector<std::vector<float> > groupSum(groups.size(), std::vector<float>(filmPixels * 4u, 0.f));
+	for (u_int d = 0; d < devCount; ++d) {
+		if (!m.hasData[d])
+			continue;
+		for (size_t i = 0; i < auxSum.size(); ++i)
+			auxSum[i] += m.aux[d][i];
+		for (size_t i = 0; i < classASum.size(); ++i)
+			classASum[i] += m.classA[d][i];
+		for (size_t g = 0; g < groupSum.size() && g < m.groups[d].size(); ++g) {
+			const std::vector<float> &src = m.groups[d][g];
+			std::vector<float> &dst = groupSum[g];
+			for (size_t i = 0; i < dst.size(); ++i)
+				dst[i] += src[i];
+		}
+	}
+	std::vector<const float *> groupPtrs;
+	for (const std::vector<float> &g : groupSum)
+		groupPtrs.push_back(g.data());
+
+	{
+		std::unique_lock<std::mutex> filmLock(*(engine->filmMutex));
+		m.active = cyclesAdaptive->RunExternalCheck(engine->GetFilm(), groupPtrs,
+				threadFilm.GetWidth(), auxSum.data(), classASum.data());
+	}
+	++m.generation;
+	myGen = m.generation;
+	return m.active;
+}
+
+// Uploads the shared active list when another device ran a newer check. Returns true
+// when a new list was sent to this device.
+bool PathOCLOpenCLRenderThread::MultiGPUFollow(u_int &myGen) {
+	PathOCLRenderEngine *engine = (PathOCLRenderEngine *)renderEngine;
+	PathOCLRenderEngine::CyclesMultiGPU &m = engine->cyclesMulti;
+	std::shared_ptr<const CyclesAdaptiveSampling::ActivePixelList> active;
+	{
+		std::unique_lock<std::mutex> lock(m.mtx);
+		if (m.generation == myGen)
+			return false;
+		myGen = m.generation;
+		active = m.active;
+	}
+	const u_int activeCount = active ? static_cast<u_int>(active->pixels.size()) : 0u;
+	if (activeCount > 0u)
+		intersectionDevice->EnqueueWriteBuffer(adaptiveActivePixelsBuff, CL_TRUE,
+				sizeof(u_int) * activeCount, active->pixels.data());
+	++adaptiveGeneration;
+	const u_int newState[4] = { activeCount, adaptiveGeneration, 0u, 0u };
+	intersectionDevice->EnqueueWriteBuffer(adaptiveStateBuff, CL_TRUE, sizeof(u_int) * 4u, newState);
+	return true;
+}
+
 void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 	//SLG_LOG("[PathOCLRenderThread::" << threadIndex << "] Rendering thread started");
 
@@ -162,6 +260,8 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 	// GPU step G3: convergence check on the device (LUXCORE_ADAPTIVE_GPU_HOST_CHECK=1 or
 	// LUXCORE_ADAPTIVE_WINDOW>0 keep the G2 host check)
 	bool cyclesG3 = false;
+	bool cyclesMulti = false;
+	u_int cyclesMultiGen = 0u;
 	bool gpuGateEnabled = false;
 	u_int gpuGateCap = 0u;
 	u_int gpuGateStalledBatches = 0u;
@@ -178,11 +278,17 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 		// G3 only on CUDA: the OpenCL kernels have no warp/work-group reduction for the
 		// shared counters and the float sum, so every thread hits the same address
 		const bool isCUDA = (intersectionDevice->GetDeviceDesc()->GetType() & DEVICE_TYPE_CUDA_ALL) != 0;
-		cyclesG3 = isCUDA && IsAdaptiveG3Available() &&
+		// Several GPUs (LUXCORE_ADAPTIVE_MULTIGPU=1): one shared host check (G2) for all devices
+		cyclesMulti = (engine->oclRenderThreadCount > 1);
+		cyclesG3 = isCUDA && !cyclesMulti && IsAdaptiveG3Available() &&
 				!(hostCheck && (std::atoi(hostCheck) != 0)) &&
 				!(window && (std::atoi(window) > 0));
 		if (!isCUDA)
 			SLG_LOG("[CyclesAdaptive] OpenCL device: convergence check on the host (G2)");
+		if (cyclesMulti) {
+			SLG_LOG("[CyclesAdaptive] Multi-GPU: shared host check (G2) on " << engine->oclRenderThreadCount << " devices");
+			std::cerr << "[CyclesAdaptive] Multi-GPU: shared host check (G2) on " << engine->oclRenderThreadCount << " devices" << std::endl;
+		}
 		adaptiveG3Active = cyclesG3;
 
 		// G3b sampler gate: default on in stop mode (G3), default off in progressive mode.
@@ -383,7 +489,9 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 							(gpuGateEnabled ? (", gateCap=" + ToString(gpuGateCap)) : std::string()) << std::endl;
 					std::cerr.unsetf(std::ios_base::floatfield);
 				}
-			} else if (cyclesAdaptive->IsExternalCheckDue(cyclesTotalSamples) &&
+			} else if (cyclesMulti && MultiGPUFollow(cyclesMultiGen)) {
+				// Another device ran the shared check: this device now uses the new active list
+			} else if (cyclesAdaptive->IsExternalCheckDue(cyclesMulti ? MultiGPUTotal(cyclesTotalSamples) : cyclesTotalSamples) &&
 					(stopFastCheck || (now - cyclesLastCheckTime >= cyclesCheckInterval))) {
 				const double timeCheckStart = now;
 
@@ -409,7 +517,9 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 					groups.push_back(threadFilm.channel_RADIANCE_PER_PIXEL_NORMALIZEDs[i]->GetPixels());
 
 				std::shared_ptr<const CyclesAdaptiveSampling::ActivePixelList> active;
-				{
+				if (cyclesMulti)
+					active = MultiGPUCheck(cyclesAdaptive, groups, cyclesAux, cyclesClassA, cyclesMultiGen);
+				else {
 					std::unique_lock<std::mutex> lock(*(engine->filmMutex));
 					active = cyclesAdaptive->RunExternalCheck(engine->GetFilm(), groups,
 							threadFilm.GetWidth(), cyclesAux.data(), cyclesClassA.data());
