@@ -122,9 +122,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-minor: [10, 11, 12, 13, 14]
+        python-minor: [13]
         #os: [ubuntu-latest, windows-2022, macos-15, windows-11-arm]
-        os: [ubuntu-latest, windows-2022, macos-15]
+        os: [ubuntu-latest]
     env:
       # Reminder: report all variables here to CIBW_ENVIRONMENT_PASS_LINUX
       BUILD_TYPE: ${{ github.event.inputs.build-type || 'Release' }}
@@ -544,3 +544,27 @@ jobs:
         uses: actions/attest-build-provenance@v3
         with:
           subject-path: ${{ github.workspace }}/dist/*
+
+  # AZR test build: publish the Linux wheel as a pre-release, so a cloud machine
+  # can download it without logging in to GitHub
+  release-azr:
+    needs: [build-wheels]
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/azr-linux-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: cibw-wheels-*
+          path: dist
+          merge-multiple: true
+      - name: Publish pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}-${{ github.sha }}
+          target_commitish: ${{ github.sha }}
+          name: "Test build (Linux, Python 3.13) ${{ github.ref_name }}"
+          body: "Test build for measurements only. Not an official LuxCore release."
+          prerelease: true
+          files: dist/*.whl
