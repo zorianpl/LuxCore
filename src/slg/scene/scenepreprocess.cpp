@@ -120,8 +120,11 @@ void Scene::Preprocess(Context& ctx, const u_int filmWidth, const u_int filmHeig
 			dataSet->Add(objDefs.GetSceneObject(i).GetExtMesh());
 
 #if !defined(LUXRAYS_DISABLE_CUDA)
-		if (useOpacity && !HasDefaultWorldVolume() &&
-				imgMapCache.GetImageResizePolicy()->GetType() == POLICY_NONE) {
+		if (useOpacity && HasDefaultWorldVolume()) {
+			SDL_LOG("OptiX opacity skipped because the scene has a default world volume.");
+		} else if (useOpacity && imgMapCache.GetImageResizePolicy()->GetType() != POLICY_NONE) {
+			SDL_LOG("OptiX opacity skipped because image resizing can replace mask pixels after accelerator construction.");
+		} else if (useOpacity) {
 			auto data = std::make_shared<OptixOpacityData>();
 			data->maps.resize(objDefs.GetSize());
 			std::unordered_map<const void *, bool> hasZero;
@@ -143,6 +146,9 @@ void Scene::Preprocess(Context& ctx, const u_int filmWidth, const u_int filmHeig
 			SDL_LOG("OptiX opacity candidates: " << count << "/" << objDefs.GetSize());
 			if (count)
 				dataSet->SetOptixOpacity(std::move(data));
+			else {
+				SDL_LOG("OptiX opacity skipped because no instance has a supported mask with zero coverage.");
+			}
 		}
 #endif
 		dataSet->Preprocess();
