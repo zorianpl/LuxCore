@@ -44,7 +44,8 @@ class IntelOIDN : public ImagePipelinePlugin {
 public:
 	IntelOIDN(const std::string filterType,
 			const int oidnMemLimit, const float sharpness,
-			bool enablePrefiltering, const float fireflySigma = 0.f);
+			bool enablePrefiltering, const float fireflySigma = 0.f,
+			bool legacyPrefilter = true);
 
 	virtual ImagePipelinePlugin *Copy() const;
 
@@ -69,7 +70,7 @@ private:
 			const float *srcBuffer, float *dstBuffer,
 			const float *albedoBuffer, const float *normalBuffer,
 			const u_int width, const u_int height,
-			const bool cleanAux) const;
+			const bool cleanAux, const char *auxInput = nullptr) const;
 	// Local outlier suppression of the denoiser input (keeps OIDN from
 	// smearing fireflies into blobs)
 	void SuppressFireflies(float *buf, const u_int width, const u_int height) const;
@@ -83,14 +84,17 @@ private:
 		ar & enablePrefiltering;
 		if (version >= 5)
 			ar & fireflySigma;
+		if (version >= 6)
+			ar & legacyPrefilter;
 	}
 
 	std::string filterType;
-	u_int iTileCount;
-	u_int jTileCount;
+	u_int iTileCount = 0;
+	u_int jTileCount = 0;
 	int oidnMemLimit; //needs to be signed int for OIDN call
 	float sharpness;
 	bool enablePrefiltering;
+	bool legacyPrefilter = true;
 	// Firefly suppression threshold in units of local sigma (0 = off)
 	float fireflySigma;
 };
@@ -98,7 +102,7 @@ private:
 }
 
 
-BOOST_CLASS_VERSION(slg::IntelOIDN, 5)
+BOOST_CLASS_VERSION(slg::IntelOIDN, 6)
 
 BOOST_CLASS_EXPORT_KEY(slg::IntelOIDN)
 

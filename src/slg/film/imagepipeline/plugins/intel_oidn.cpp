@@ -51,11 +51,12 @@ void errorCallback(void* userPtr, lux::oidn::Error error, const char* message) {
 }
 
 IntelOIDN::IntelOIDN(const string ft, const int m, const float s, const bool pref,
-		const float fs) {
+		const float fs, const bool legacy) {
 	filterType = ft;
 	oidnMemLimit = m;
 	sharpness = s;
 	enablePrefiltering = pref;
+	legacyPrefilter = legacy;
 	fireflySigma = fs;
 }
 
@@ -68,7 +69,8 @@ IntelOIDN::IntelOIDN() {
 }
 
 ImagePipelinePlugin *IntelOIDN::Copy() const {
-	return new IntelOIDN(filterType, oidnMemLimit, sharpness, enablePrefiltering, fireflySigma);
+	return new IntelOIDN(filterType, oidnMemLimit, sharpness, enablePrefiltering,
+			fireflySigma, legacyPrefilter);
 }
 
 // Scale outliers down to the local median + k * MAD (5x5 window on luma).
@@ -164,7 +166,7 @@ void IntelOIDN::SuppressFireflies(float *buf, const u_int width, const u_int hei
 void IntelOIDN::FilterImage(const string &imageName,
 		const float *srcBuffer, float * dstBuffer,
 		const float *albedoBuffer, const float *normalBuffer,
-		const u_int width, const u_int height, const bool cleanAux) const {
+		const u_int width, const u_int height, const bool cleanAux, const char *auxInput) const {
 
     lux::oidn::DeviceRef device = lux::oidn::newDevice(lux::oidn::DeviceType::CPU);
 
@@ -179,27 +181,26 @@ void IntelOIDN::FilterImage(const string &imageName,
 	device.set("setAffinity", false);
     device.commit();
 
-    lux::oidn::FilterRef filter = device.newFilter(filterType.c_str());
-
-    lux::oidn::BufferRef colorBuf = device.newBuffer((float*)srcBuffer, width * height * 3 * sizeof(float));
-    lux::oidn::BufferRef albedoBuf = device.newBuffer((float*)albedoBuffer, width * height * 3 * sizeof(float));
-    lux::oidn::BufferRef normalBuf = device.newBuffer((float*)normalBuffer, width * height * 3 * sizeof(float));
-    lux::oidn::BufferRef dstBuf = device.newBuffer((float*)dstBuffer, width * height * 3 * sizeof(float));
-
-
-    filter.set("hdr", true);
-	filter.set("cleanAux", cleanAux);
+	auto filter = device.newFilter(auxInput ? "RT" : filterType.c_str());
+	const auto bindInput = [&](const char *name, const float *data) {
+		filter.setImage(name, const_cast<float *>(data), lux::oidn::Format::Float3, width, height);
+	};
 	filter.set("maxMemoryMB", oidnMemLimit);
-    filter.setImage("color", colorBuf, lux::oidn::Format::Float3, width, height);
-    if (albedoBuffer) {
-        filter.setImage("albedo", albedoBuf, lux::oidn::Format::Float3, width, height);
-
-        // Normals can only be used if albedo is supplied as well
-        if (normalBuffer)
-            filter.setImage("normal", normalBuf, lux::oidn::Format::Float3, width, height);
-    }
-    
-    filter.setImage("output", dstBuf, lux::oidn::Format::Float3, width, height);
+	if (auxInput) {
+		// RT selects a feature-specific model by input name. HDR color
+		// processing would clamp negative components of shading normals.
+		bindInput(auxInput, srcBuffer);
+	} else {
+		filter.set("hdr", true);
+		filter.set("cleanAux", cleanAux);
+		bindInput("color", srcBuffer);
+		if (albedoBuffer) {
+			bindInput("albedo", albedoBuffer);
+			if (normalBuffer)
+				bindInput("normal", normalBuffer);
+		}
+	}
+	filter.setImage("output", dstBuffer, lux::oidn::Format::Float3, width, height);
     filter.commit();
 
     SLG_LOG("IntelOIDNPlugin executing " + imageName + " filter");
@@ -220,10 +221,7 @@ IntelOIDN::float_buffer IntelOIDN::PrepareBuffer (
 	const u_int height,
 	bool enablePrefiltering
 ) const {
-	IntelOIDN::float_buffer outBuffer(width * height * 3);
-	IntelOIDN::float_buffer tmpBuffer(outBuffer.size());
-	IntelOIDN::float_buffer dummy1(outBuffer.size());
-	IntelOIDN::float_buffer dummy2(outBuffer.size());
+	float_buffer tmpBuffer(width * height * 3);
 
 	// Extract channel
 	tbb::parallel_for(
@@ -234,29 +232,25 @@ IntelOIDN::float_buffer IntelOIDN::PrepareBuffer (
 		}
 	);
 
-	// Prefilter
-	if (enablePrefiltering) {
-		try {
-			FilterImage(
-				imageName,
-				&tmpBuffer[0],
-				&outBuffer[0],
-				&dummy1[0],
-				&dummy2[0],
-				width, height,
-				false
-			);
-		} catch (std::exception &e) {
-			SLG_LOG("[IntelOIDNPlugin] WARNING: prefiltering " << imageName
-				<< " failed (" << e.what() << "), using the raw channel");
-			return tmpBuffer;
+	if (!enablePrefiltering)
+		return tmpBuffer;
+
+	try {
+		float_buffer outBuffer(tmpBuffer.size());
+		if (legacyPrefilter) {
+			float_buffer dummy1(tmpBuffer.size()), dummy2(tmpBuffer.size());
+			FilterImage(imageName, tmpBuffer.data(), outBuffer.data(), dummy1.data(),
+					dummy2.data(), width, height, false);
+		} else {
+			FilterImage(imageName, tmpBuffer.data(), outBuffer.data(), nullptr,
+					nullptr, width, height, false, imageName.c_str());
 		}
-	} else {
+		return outBuffer;
+	} catch (const std::exception &e) {
+		SLG_LOG("[IntelOIDNPlugin] WARNING: prefiltering " << imageName
+				<< " failed (" << e.what() << "), using the raw channel");
 		return tmpBuffer;
 	}
-
-	return outBuffer;
-
 }
 
 
@@ -290,7 +284,7 @@ void IntelOIDN::Apply(Film &film, const u_int index) {
 	// Prepare functions
 	auto prepareAlbedo = [&]() {
 		albedoBuffer = PrepareBuffer(
-			"Albedo",
+			"albedo",
 			*film.channel_ALBEDO,
 			width,
 			height,
@@ -300,7 +294,7 @@ void IntelOIDN::Apply(Film &film, const u_int index) {
 
 	auto prepareNormal = [&]() {
 		normalBuffer = PrepareBuffer(
-			"Normal",
+			"normal",
 			*film.channel_AVG_SHADING_NORMAL,
 			width,
 			height,
