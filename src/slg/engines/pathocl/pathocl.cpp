@@ -283,6 +283,7 @@ PropertiesUPtr PathOCLRenderEngine::ToProperties(const Properties &cfg) {
 			cfg.Get(GetDefaultProps()->Get("pathocl.pixelatomics.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("pathocl.compaction.mask")) <<
 			cfg.Get(GetDefaultProps()->Get("pathocl.fastshadow.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("pathocl.fastmat.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("opencl.task.count")) <<
 			Sampler::ToProperties(cfg) <<
 			PhotonGICache::ToProperties(cfg);
@@ -303,6 +304,7 @@ PropertiesUPtr PathOCLRenderEngine::GetDefaultProps() {
 			Property("pathocl.pixelatomics.enable")(true) <<
 			Property("pathocl.compaction.mask")(0u) <<
 			Property("pathocl.fastshadow.enable")(false) <<
+			Property("pathocl.fastmat.enable")(false) <<
 			Property("opencl.task.count")("AUTO") <<
 			PhotonGICache::GetDefaultProps();
 

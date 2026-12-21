@@ -22,7 +22,7 @@
 // Main material functions
 //------------------------------------------------------------------------------
 
-#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_FAST_SHADOW)
+#if defined(LUXRAYS_CUDA_DEVICE) && (defined(SLG_FAST_SHADOW) || defined(SLG_FAST_MAT))
 // Only leaf materials with default opacity and volume operations are eligible.
 OPENCL_FORCE_INLINE bool Material_HasDefaultVisibility(const MaterialType type) {
 	switch (type) {
@@ -230,6 +230,11 @@ OPENCL_FORCE_NOT_INLINE float3 Material_GetPassThroughTransparency(const uint ma
 #endif
 
 	__global const Material* restrict startMat = &mats[matIndex];
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_FAST_MAT)
+	if (startMat->frontTranspTexIndex == NULL_INDEX && startMat->backTranspTexIndex == NULL_INDEX &&
+			Material_HasDefaultVisibility(startMat->type))
+		return BLACK;
+#endif
 	const size_t gid = get_global_id(0);
 	__global float *evalStack = &matEvalStacks[gid * maxMaterialEvalStackSize];
 
@@ -337,6 +342,10 @@ OPENCL_FORCE_NOT_INLINE uint Material_GetInteriorVolume(const uint matIndex,
 #endif
 
 	__global const Material* restrict startMat = &mats[matIndex];
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_FAST_MAT)
+	if (Material_HasDefaultVisibility(startMat->type))
+		return startMat->interiorVolumeIndex;
+#endif
 	const size_t gid = get_global_id(0);
 	__global float *evalStack = &matEvalStacks[gid * maxMaterialEvalStackSize];
 
@@ -390,6 +399,10 @@ OPENCL_FORCE_NOT_INLINE uint Material_GetExteriorVolume(const uint matIndex,
 #endif
 
 	__global const Material* restrict startMat = &mats[matIndex];
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_FAST_MAT)
+	if (Material_HasDefaultVisibility(startMat->type))
+		return startMat->exteriorVolumeIndex;
+#endif
 	const size_t gid = get_global_id(0);
 	__global float *evalStack = &matEvalStacks[gid * maxMaterialEvalStackSize];
 

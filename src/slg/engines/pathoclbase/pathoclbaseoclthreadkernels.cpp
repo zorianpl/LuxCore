@@ -129,6 +129,8 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 		const auto &cfg = renderEngine->renderConfig.GetConfig();
 		if (cfg.Get(Property("pathocl.fastshadow.enable")(false)).Get<bool>())
 			kernelsParameters.push_back("-D SLG_FAST_SHADOW");
+		if (cfg.Get(Property("pathocl.fastmat.enable")(false)).Get<bool>())
+			kernelsParameters.push_back("-D SLG_FAST_MAT");
 	}
 
 	if (compactionMask) {
