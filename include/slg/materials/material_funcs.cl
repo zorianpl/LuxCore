@@ -22,6 +22,19 @@
 // Main material functions
 //------------------------------------------------------------------------------
 
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_FAST_SHADOW)
+// Only leaf materials with default opacity and volume operations are eligible.
+OPENCL_FORCE_INLINE bool Material_HasDefaultVisibility(const MaterialType type) {
+	switch (type) {
+		case MATTE: case ROUGHMATTE: case MIRROR: case GLOSSY2:
+		case METAL2: case VELVET: case CLOTH: case CARPAINT: case DISNEY:
+			return true;
+		default:
+			return false;
+	}
+}
+#endif
+
 //------------------------------------------------------------------------------
 // Material_Albedo
 //------------------------------------------------------------------------------

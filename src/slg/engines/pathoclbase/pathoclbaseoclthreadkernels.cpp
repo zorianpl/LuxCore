@@ -124,6 +124,13 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 	const string kernelSource = GetKernelSources();
 	string microKernelSource = slg::ocl::KernelSource_pathoclbase_kernels_micro;
 
+	if ((renderEngine->GetType() == PATHOCL) &&
+			(intersectionDevice.GetDeviceDesc().GetType() & DEVICE_TYPE_CUDA_ALL)) {
+		const auto &cfg = renderEngine->renderConfig.GetConfig();
+		if (cfg.Get(Property("pathocl.fastshadow.enable")(false)).Get<bool>())
+			kernelsParameters.push_back("-D SLG_FAST_SHADOW");
+	}
+
 	if (compactionMask) {
 		kernelsParameters.push_back("-D SLG_PATH_COMPACTION");
 		microKernelSource += slg::ocl::KernelSource_pathoclbase_kernels_compaction;

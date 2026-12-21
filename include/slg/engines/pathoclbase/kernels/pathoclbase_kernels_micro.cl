@@ -503,7 +503,23 @@ __kernel void AdvancePaths_MK_RT_DL(
 	taskDirectLight->seedPassThroughEvent = seedPassThroughEvent;
 
 	int throughShadowTransparency = taskDirectLight->throughShadowTransparency;
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_FAST_SHADOW)
+	// Keep the RNG advance and state transition even for a known opaque hit.
+	const uint shadowMesh = rayHits[gid].meshIndex;
+	bool blocked = false;
+	if (shadowMesh != NULL_INDEX && scene->defaultVolumeIndex == NULL_INDEX &&
+			directLightVolInfos[gid].currentVolumeIndex == NULL_INDEX &&
+			directLightVolInfos[gid].volumeIndexListSize == 0u) {
+		__global const Material *m = &mats[sceneObjs[shadowMesh].materialIndex];
+		blocked = Material_HasDefaultVisibility(m->type) && !(m->eventTypes & TRANSMIT) &&
+				m->frontTranspTexIndex == NULL_INDEX && m->backTranspTexIndex == NULL_INDEX &&
+				m->interiorVolumeIndex == NULL_INDEX && m->exteriorVolumeIndex == NULL_INDEX &&
+				Spectrum_IsBlack(VLOAD3F(m->passThroughShadowTransparency.c));
+	}
+	const bool continueToTrace = !blocked &&
+#else
 	const bool continueToTrace =
+#endif
 		Scene_Intersect(taskConfig,
 			EYE_RAY | SHADOW_RAY,
 			&throughShadowTransparency,
