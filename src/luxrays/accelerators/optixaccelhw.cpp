@@ -20,6 +20,7 @@
 #include "luxrays/usings.h"
 #if !defined(LUXRAYS_DISABLE_CUDA)
 
+#include <unordered_map>
 #include "luxrays/core/context.h"
 #include "luxrays/core/exttrianglemesh.h"
 #include "luxrays/devices/cudaintersectiondevice.h"
@@ -38,7 +39,15 @@ typedef struct Params {
 	OptixTraversableHandle optixHandle;
 	CUdeviceptr rayBuff;
 	CUdeviceptr rayHitBuff;
+	CUdeviceptr opacityMaps;
 } OptixAccelParams;
+
+struct OptixOpacityRecord {
+	CUdeviceptr triangles, uvs, pixels;
+	unsigned int width, height, channels, nearest;
+	float uScale, vScale, uDelta, vDelta, gain;
+};
+static_assert(sizeof(OptixOpacityRecord) == 64);
 
 //------------------------------------------------------------------------------
 
@@ -308,6 +317,11 @@ local2World = 					itm.GetLocal2World(0.f);
 
 		LR_LOG(device.GetContext(), "Optix accelerator leafs: " << optixInstances.size());
 
+		const bool useOpacity = optixAccel.opacity &&
+				optixAccel.opacity->maps.size() == optixInstances.size();
+		optixAccelParams.opacityMaps = useOpacity ?
+				UploadOpacity(*cudaDevice, optixAccel, optixInstances) : 0;
+
 		// Allocate  optix instances on device
 		HardwareDeviceBuffer *optixInstancesBuff = nullptr;
 		cudaDevice->AllocBufferRO(&optixInstancesBuff, &optixInstances[0], sizeof(OptixInstance) * optixInstances.size());
@@ -350,6 +364,8 @@ local2World = 					itm.GetLocal2World(0.f);
 		// Build compile options
 		vector<string> cudaProgramParameters;
 		cudaProgramParameters.push_back("-D LUXRAYS_OPENCL_KERNEL");
+		if (useOpacity)
+			cudaProgramParameters.push_back("-D LUXRAYS_OPTIX_OPACITY");
 		cudaProgramParameters.push_back("-D PARAM_RAY_EPSILON_MIN=" + ToString(MachineEpsilon::GetMin()) + "f");
 		cudaProgramParameters.push_back("-D PARAM_RAY_EPSILON_MAX=" + ToString(MachineEpsilon::GetMax()) + "f");
 		cudaProgramParameters = cudaDevice->AddKernelOpts(cudaProgramParameters);
@@ -466,6 +482,10 @@ local2World = 					itm.GetLocal2World(0.f);
 		hitProgGroupDesc.flags = OPTIX_PROGRAM_GROUP_FLAGS_NONE;
 		hitProgGroupDesc.hitgroup.moduleCH = optixModule;
 		hitProgGroupDesc.hitgroup.entryFunctionNameCH = "__closesthit__OptixAccel";
+		if (useOpacity) {
+			hitProgGroupDesc.hitgroup.moduleAH = optixModule;
+			hitProgGroupDesc.hitgroup.entryFunctionNameAH = "__anyhit__OptixOpacity";
+		}
 
 		optixErrLogSize = sizeof(optixErrLog);
 		CHECK_OPTIX_ERROR(optixProgramGroupCreate(
@@ -581,6 +601,53 @@ local2World = 					itm.GetLocal2World(0.f);
 			HardwareDeviceBuffer *rayHitBuff, const unsigned int rayCount);
 
 private:
+	CUdeviceptr UploadOpacity(CUDAIntersectionDevice &cuda, const OptixAccel &accel,
+			vector<OptixInstance> &instances) {
+		static_assert(sizeof(Triangle) == 3 * sizeof(unsigned int));
+		static_assert(sizeof(UV) == 2 * sizeof(float));
+		// Share immutable buffers even when instances use different materials.
+		// optixOutputBuffers owns the allocations for the lifetime of the IAS.
+		unordered_map<const void *, CUdeviceptr> buffers;
+		size_t bytes = 0;
+		const auto upload = [&](const void *src, const size_t size) {
+			auto &address = buffers[src];
+			if (!address) {
+				HardwareDeviceBuffer *buffer = nullptr;
+				cuda.AllocBufferRO(&buffer, src, size, "Optix opacity");
+				optixOutputBuffers.push_back(buffer);
+				address = static_cast<CUDADeviceBuffer *>(buffer)->GetCUDADevicePointer();
+				bytes += size;
+			}
+			return address;
+		};
+
+		vector<OptixOpacityRecord> records(instances.size());
+		for (auto &instance : instances) {
+			const unsigned int id = instance.instanceId;
+			const auto &map = accel.opacity->maps[id];
+			if (!map.pixels) {
+				instance.flags |= OPTIX_INSTANCE_FLAG_DISABLE_ANYHIT;
+				continue;
+			}
+			const auto *mesh = accel.meshes[id];
+			const auto &base = (mesh->GetType() == TYPE_EXT_TRIANGLE_INSTANCE) ?
+					dynamic_cast<const ExtInstanceTriangleMesh &>(*mesh).GetExtTriangleMesh() :
+					dynamic_cast<const ExtTriangleMesh &>(*mesh);
+			records[id] = {
+				upload(base.GetTriangles().data(), base.GetTriangles().size_bytes()),
+				upload(base.GetUVs(map.uvIndex).get(), base.GetTotalVertexCount() * sizeof(UV)),
+				upload(map.pixels, size_t(map.width) * map.height * map.channels),
+				map.width, map.height, map.channels, map.nearest ? 1u : 0u,
+				map.uScale, map.vScale, map.uDelta, map.vDelta, map.gain
+			};
+		}
+		const auto table = upload(records.data(), records.size() * sizeof(OptixOpacityRecord));
+		// AllocBufferRO enqueues an asynchronous copy from local records.
+		cuda.FinishQueue();
+		LR_LOG(device.GetContext(), "OptiX opacity buffers: " << bytes << " bytes");
+		return table;
+	}
+
 	void BuildTraversable(TriangleMeshConstRef mesh,
 			OptixTraversableHandle &handle,
 			HardwareDeviceBuffer **outputBuffer) {

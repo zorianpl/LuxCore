@@ -104,12 +104,13 @@ static __forceinline__ __device__ unsigned int optixGetInstanceIndex()
 }
 
 //------------------------------------------------------------------------------
-// This must match the definition in optixaccel.cpp
+// This must match the definition in optixaccelhw.cpp
 
 typedef struct Params {
 	OptixTraversableHandle optixHandle;
 	CUdeviceptr rayBuff;
 	CUdeviceptr rayHitBuff;
+	CUdeviceptr opacityMaps;
 } OptixAccelParams;
 
 //------------------------------------------------------------------------------
@@ -138,6 +139,78 @@ extern "C" __global__ void __raygen__OptixAccel() {
             0,
             0, 1, 0);
 }
+
+#if defined(LUXRAYS_OPTIX_OPACITY)
+struct OptixOpacityRecord {
+	CUdeviceptr triangles, uvs, pixels;
+	unsigned int width, height, channels, nearest;
+	float uScale, vScale, uDelta, vDelta, gain;
+};
+static_assert(sizeof(OptixOpacityRecord) == 64, "Invalid opacity record layout");
+
+static __forceinline__ __device__ void optixIgnoreIntersection() {
+	asm volatile("call _optix_ignore_intersection, ();" : : : "memory");
+}
+
+static __forceinline__ __device__ unsigned int OpacityRepeat(int x, const int size) {
+	if ((unsigned int)x < (unsigned int)size)
+		return x;
+	x %= size;
+	return x < 0 ? x + size : x;
+}
+
+// ImageMap_GetTexel_FloatValue for BYTE storage. A scalar texture uses
+// luminance for RGB(A), not the file's fourth channel.
+static __forceinline__ __device__ float OpacityTexel(const OptixOpacityRecord &map,
+		const unsigned int x, const unsigned int y) {
+	const unsigned char *p = (const unsigned char *)map.pixels +
+			((unsigned long long)y * map.width + x) * map.channels;
+	const float inv = 1.f / 255.f;
+	if (map.channels <= 2)
+		return p[0] * inv;
+	return .212671f * (p[0] * inv) + .715160f * (p[1] * inv) + .072169f * (p[2] * inv);
+}
+
+static __forceinline__ __device__ float OpacityLookup(const OptixOpacityRecord &map,
+		const float u, const float v) {
+	// Match ImageMap_GetFloat, including the half texel shift for linear filtering.
+	const float shift = map.nearest ? 0.f : .5f;
+	const float s = u * map.width - shift;
+	const float t = v * map.height - shift;
+	// Defer invalid coordinates to the regular material path.
+	if (!(fabsf(s) < 2147483648.f && fabsf(t) < 2147483648.f))
+		return 1.f;
+	const int s0 = (int)floorf(s), t0 = (int)floorf(t);
+	const unsigned int x = OpacityRepeat(s0, map.width), y = OpacityRepeat(t0, map.height);
+	const float c0 = OpacityTexel(map, x, y);
+	if (map.nearest)
+		return map.gain * c0;
+	const unsigned int x1 = x + 1 == map.width ? 0 : x + 1;
+	const unsigned int y1 = y + 1 == map.height ? 0 : y + 1;
+	const float ds = s - s0, dt = t - t0;
+	const float ids = 1.f - ds, idt = 1.f - dt;
+	const float c1 = OpacityTexel(map, x, y1);
+	const float c2 = OpacityTexel(map, x1, y);
+	const float c3 = OpacityTexel(map, x1, y1);
+	return map.gain * (ids * idt * c0 + ids * dt * c1 + ds * idt * c2 + ds * dt * c3);
+}
+
+// Both eye and shadow rays use this hit group. Partial coverage must still
+// consume the path's pass-through event in LuxCore, in closest-hit order.
+extern "C" __global__ void __anyhit__OptixOpacity() {
+	const OptixOpacityRecord &map =
+			((const OptixOpacityRecord *)optixAccelParams.opacityMaps)[optixGetInstanceId()];
+	const uint3 tri = ((const uint3 *)map.triangles)[optixGetPrimitiveIndex()];
+	const float2 *uv = (const float2 *)map.uvs;
+	const float2 a = uv[tri.x], b = uv[tri.y], c = uv[tri.z];
+	const float2 bary = optixGetTriangleBarycentrics();
+	const float b0 = 1.f - bary.x - bary.y;
+	const float u = (b0 * a.x + bary.x * b.x + bary.y * c.x) * map.uScale + map.uDelta;
+	const float v = (b0 * a.y + bary.x * b.y + bary.y * c.y) * map.vScale + map.vDelta;
+	if (OpacityLookup(map, u, v) == 0.f)
+		optixIgnoreIntersection();
+}
+#endif
 
 extern "C" __global__ void __closesthit__OptixAccel() {
 	const uint3 launchIndex = optixGetLaunchIndex();
