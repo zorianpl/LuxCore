@@ -137,7 +137,10 @@ OPENCL_FORCE_INLINE uint SobolPattern_PixelKey(const uint pattern,
 OPENCL_FORCE_INLINE float SobolPattern_GetSample(
 		__global const uint* restrict sobolDirections,
 		const uint pattern, const uint patternLength, const uint seedBase,
-		const uint pass, const uint pixelKey, const uint index) {
+		const uint samplePass, const uint pixelKey, const uint index) {
+	// The scrambled sequences have to start from 0 to be well stratified
+	const uint pass = samplePass - SOBOL_STARTOFFSET;
+
 	// Dimensions used together share the same set: they are stratified together.
 	// Different sets are not correlated.
 	uint set = index;

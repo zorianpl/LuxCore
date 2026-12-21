@@ -425,7 +425,10 @@ void PathOCLBaseOCLRenderThread::InitSamplerSharedDataBuffer() {
 		// Initialize SobolSamplerSharedData fields
 		slg::ocl::SobolSamplerSharedData *sssd = (slg::ocl::SobolSamplerSharedData *)buffer;
 
-		sssd->seedBase = renderEngine->seedBase;
+		// Each device has its own pass counters, always starting from the same
+		// value: a different seed is required to not render the same samples
+		// on all devices
+		sssd->seedBase = renderEngine->seedBase + threadIndex * 0x9e3779b1u;
 		sssd->bucketIndex = 0;
 		sssd->filmRegionPixelCount = filmRegionPixelCount;
 
