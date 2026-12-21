@@ -30,6 +30,8 @@
 
 namespace luxrays {
 
+struct OptixOpacityData;
+
 class DataSet {
 public:
 	DataSet(const Context& luxRaysContext);
@@ -47,6 +49,10 @@ public:
 	bool HasMotionBlur() const { return hasMotionBlur; }
 
 	TriangleMeshID Add(MeshConstRef mesh);
+	void SetOptixOpacity(std::shared_ptr<const OptixOpacityData> data) {
+		assert(!preprocessed);
+		optixOpacity = std::move(data);
+	}
 	void Preprocess();
 	bool IsPreprocessed() const { return preprocessed; }
 	void UpdateBBoxes();
@@ -76,6 +82,7 @@ private:
 	u_longlong totalVertexCount;
 	u_longlong totalTriangleCount;
 	std::deque<const Mesh *> meshes;
+	std::shared_ptr<const OptixOpacityData> optixOpacity;
 
 	BBox bbox;
 	BSphere bsphere;

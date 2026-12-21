@@ -137,7 +137,7 @@ AcceleratorConstSPtr DataSet::GetAccelerator(const AcceleratorType accelType) co
 					break;
 #if !defined(LUXRAYS_DISABLE_CUDA)
 				case ACCEL_OPTIX:
-					accel = std::make_shared<OptixAccel>(context);
+					accel = std::make_shared<OptixAccel>(context, optixOpacity);
 					break;
 #endif
 				default:

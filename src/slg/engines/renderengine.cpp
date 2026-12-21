@@ -71,6 +71,8 @@ RenderEngine::RenderEngine(RenderConfigRef cfg) :
 		cfgProps.Get("opencl.platform.index") <<
 		cfgProps.GetAllProperties("accelerator.") <<
 		cfgProps.GetAllProperties("context.");
+	if (cfgProps.Get(Property("renderengine.type")("")).Get<string>() == "PATHOCL")
+		*config << cfgProps.Get(Property("pathocl.optix.opacity.enable")(false));
 
 	ctx = std::make_unique<Context>(
 		LuxRays_DebugHandler ? LuxRays_DebugHandler : NullDebugHandler,

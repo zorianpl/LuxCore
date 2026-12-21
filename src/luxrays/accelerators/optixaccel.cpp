@@ -28,7 +28,8 @@ namespace luxrays {
 
 // OptixAccel Method Definitions
 
-OptixAccel::OptixAccel(const Context & context) : ctx(context) {
+OptixAccel::OptixAccel(const Context &context, shared_ptr<const OptixOpacityData> opacityData) :
+		ctx(context), opacity(std::move(opacityData)) {
 	initialized = false;
 }
 

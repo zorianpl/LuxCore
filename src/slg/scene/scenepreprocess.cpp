@@ -21,6 +21,14 @@
 #include "slg/core/sdl.h"
 #include "slg/scene/scene.h"
 #include "slg/cameras/camera.h"
+#if !defined(LUXRAYS_DISABLE_CUDA)
+#include "luxrays/accelerators/optixaccel.h"
+#include "luxrays/core/exttrianglemesh.h"
+#include "slg/imagemap/resizepolicies/resizepolicies.h"
+#include "slg/materials/material.h"
+#include "slg/textures/imagemaptex.h"
+#include "slg/textures/mapping/mapping.h"
+#endif
 
 using namespace std;
 using namespace luxrays;
@@ -29,6 +37,46 @@ using namespace slg;
 //------------------------------------------------------------------------------
 // Scene preprocess
 //------------------------------------------------------------------------------
+
+#if !defined(LUXRAYS_DISABLE_CUDA)
+static bool GetOptixOpacityMap(const SceneObject &obj, OptixOpacityData::Map &out) {
+	const auto &mat = obj.GetMaterial();
+	// Only these materials use the default transparency test in this trial.
+	if ((mat.GetType() != GLOSSYTRANSLUCENT && mat.GetType() != DISNEY) ||
+			obj.IsCameraInvisible() || mat.IsLightSource() || mat.IsShadowCatcher() ||
+			mat.GetInteriorVolume() || mat.GetExteriorVolume() ||
+			mat.GetPassThroughShadowTransparencyOverride() ||
+			!mat.GetPassThroughShadowTransparency().Black())
+		return false;
+
+	const auto front = mat.GetFrontTransparencyTexture();
+	if (!front || front.get() != mat.GetBackTransparencyTexture().get() ||
+			front->GetType() != IMAGEMAP)
+		return false;
+	const auto &tex = static_cast<const ImageMapTexture &>(*front);
+	if (tex.HasRandomizedTiling() || tex.GetTextureMapping().GetType() != UVMAPPING2D)
+		return false;
+	const auto &uv = static_cast<const UVMapping2D &>(tex.GetTextureMapping());
+	const auto &mesh = obj.GetExtMesh();
+	if ((mesh.GetType() != TYPE_EXT_TRIANGLE && mesh.GetType() != TYPE_EXT_TRIANGLE_INSTANCE) ||
+			uv.GetDataIndex() >= EXTMESH_MAX_DATA_COUNT || !mesh.HasUVs(uv.GetDataIndex()) ||
+			uv.uvRotation != 0.f || uv.centerrotation)
+		return false;
+
+	const auto &im = tex.GetImageMap();
+	const auto &storage = im.GetStorage();
+	if (storage.GetStorageType() != ImageMapStorage::BYTE ||
+			storage.GetWrapType() != ImageMapStorage::REPEAT ||
+			(storage.GetFilterType() != ImageMapStorage::LINEAR &&
+			 storage.GetFilterType() != ImageMapStorage::NEAREST) ||
+			!im.GetWidth() || !im.GetHeight() || !im.GetChannelCount() || im.GetChannelCount() > 4)
+		return false;
+	out = {storage.GetPixelsData(), im.GetWidth(), im.GetHeight(), im.GetChannelCount(),
+			uv.GetDataIndex(), uv.uScale, uv.vScale, uv.uDelta, uv.vDelta, tex.GetGain(),
+			storage.GetFilterType() == ImageMapStorage::NEAREST};
+	return true;
+}
+#endif
 
 void Scene::PreprocessCamera(const u_int filmWidth, const u_int filmHeight, const u_int *filmSubRegion) {
 	camera->Update(filmWidth, filmHeight, filmSubRegion);
@@ -40,7 +88,11 @@ void Scene::Preprocess(Context& ctx, const u_int filmWidth, const u_int filmHeig
 	// Check if I have to update geometry
 	//--------------------------------------------------------------------------
 
-	if (!dataSet || editActions.Has(GEOMETRY_EDIT) ||
+	const bool useOpacity = ctx.GetConfig().Get(Property("pathocl.optix.opacity.enable")(false)).Get<bool>();
+	// The OptiX instance flags and cached maps also depend on material edits.
+	const bool rebuildOpacity = useOpacity && (editActions.Has(MATERIALS_EDIT) ||
+			editActions.Has(MATERIAL_TYPES_EDIT) || editActions.Has(IMAGEMAPS_EDIT));
+	if (!dataSet || rebuildOpacity || editActions.Has(GEOMETRY_EDIT) ||
 			(editActions.Has(GEOMETRY_TRANS_EDIT) &&
 				!dataSet->DoesAllAcceleratorsSupportUpdate())) {
 		if (ctx.IsRunning()) {
@@ -55,6 +107,20 @@ void Scene::Preprocess(Context& ctx, const u_int filmWidth, const u_int filmHeig
 		for (u_int i = 0; i < objDefs.GetSize(); ++i)
 			dataSet->Add(objDefs.GetSceneObject(i).GetExtMesh());
 
+#if !defined(LUXRAYS_DISABLE_CUDA)
+		if (useOpacity && !HasDefaultWorldVolume() &&
+				imgMapCache.GetImageResizePolicy()->GetType() == POLICY_NONE) {
+			auto data = std::make_shared<OptixOpacityData>();
+			data->maps.resize(objDefs.GetSize());
+			u_int count = 0;
+			for (u_int i = 0; i < objDefs.GetSize(); ++i)
+				if (GetOptixOpacityMap(objDefs.GetSceneObject(i), data->maps[i]))
+					++count;
+			SDL_LOG("OptiX opacity candidates: " << count << "/" << objDefs.GetSize());
+			if (count)
+				dataSet->SetOptixOpacity(std::move(data));
+		}
+#endif
 		dataSet->Preprocess();
 
 		// Set the LuxRays DataSet

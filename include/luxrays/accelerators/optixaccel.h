@@ -21,14 +21,28 @@
 #ifndef _LUXRAYS_OPTIXACCEL_H
 #define	_LUXRAYS_OPTIXACCEL_H
 
+#include <memory>
+#include <vector>
 #include "luxrays/luxrays.h"
 #include "luxrays/core/accelerator.h"
 
 namespace luxrays {
 
+// Optional scene-owned byte maps, indexed by instance ID, not by base mesh.
+// As with vertex data, the device copies the pixels when building the accelerator.
+struct OptixOpacityData {
+	struct Map {
+		const void *pixels = nullptr;
+		unsigned int width, height, channels, uvIndex;
+		float uScale, vScale, uDelta, vDelta, gain;
+		bool nearest;
+	};
+	std::vector<Map> maps;
+};
+
 class OptixAccel : public Accelerator {
 public:
-	OptixAccel(const Context & context);
+	OptixAccel(const Context &context, std::shared_ptr<const OptixOpacityData> opacity = {});
 	virtual ~OptixAccel();
 
 	virtual AcceleratorType GetType() const { return ACCEL_OPTIX; }
@@ -48,6 +62,7 @@ public:
 
 private:
 	const Context & ctx;
+	std::shared_ptr<const OptixOpacityData> opacity;
 	std::deque<const Mesh * > meshes;
 	u_longlong totalVertexCount, totalTriangleCount;
 
