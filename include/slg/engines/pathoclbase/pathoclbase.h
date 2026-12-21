@@ -52,6 +52,24 @@ public:
 
 	static bool HasCachedKernels(const RenderConfig &renderConfig);
 
+	// pathocl.multigpu.split.enable: every GPU renders its own band of rows
+	// instead of the whole film. CPU threads (if any) render the whole film.
+	bool IsMultiGPUSplitEnabled() const { return multiGPUSplit; }
+	// Film sub-region rendered by the GPU thread "index"
+	void GetGPUSubRegion(const u_int index, u_int subRegion[4]) const;
+
+	// Shared by the GPU threads in split mode: a band that is ahead waits for
+	// the others, so that all bands get the same samples per pixel
+	struct MultiGPUSplitState {
+		std::mutex mtx;
+		std::vector<double> spp;
+		std::vector<double> activeTime; // seconds spent rendering (not waiting)
+		std::vector<bool> done;
+
+		void Reset(const u_int count);
+	};
+	MultiGPUSplitState multiGPUSplitState;
+
 	friend class PathOCLBaseOCLRenderThread;
 
 	size_t maxMemPageSize;
@@ -77,6 +95,11 @@ protected:
 	virtual void BeginSceneEditLockLess();
 	virtual void EndSceneEditLockLess(const EditActionList &editActions);
 
+	void InitMultiGPUSplit();
+	void ComputeMultiGPUSplitRows();
+	void UpdateMultiGPUSplitWeights();
+	std::string GetMultiGPUSplitKey() const;
+
 	void SetCachedKernels(const RenderConfig &renderConfig);
 	static std::string GetCachedKernelsHash(const RenderConfig &renderConfig);
 
@@ -91,6 +114,11 @@ protected:
 	std::vector<std::string> additionalOpenCLKernelOptions, additionalCUDAKernelOptions;
 	bool writeKernelsToFile;
 	bool compileOnly;
+
+	bool multiGPUSplit, multiGPUSplitManual;
+	std::vector<double> multiGPUSplitWeights;
+	// Row offsets relative to the film sub-region: band i = [rows[i], rows[i + 1])
+	std::vector<u_int> multiGPUSplitRows;
 
 	// Pixel filter related variables
 	std::vector<float> pixelFilterDistribution;

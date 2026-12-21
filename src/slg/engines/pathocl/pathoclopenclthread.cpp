@@ -57,11 +57,7 @@ void PathOCLOpenCLRenderThread::GetThreadFilmSize(u_int *filmWidth, u_int *filmH
 	*filmWidth = engineFilm.GetWidth();
 	*filmHeight = engineFilm.GetHeight();
 
-	const u_int *subRegion = engineFilm.GetSubRegion();
-	filmSubRegion[0] = subRegion[0];
-	filmSubRegion[1] = subRegion[1];
-	filmSubRegion[2] = subRegion[2];
-	filmSubRegion[3] = subRegion[3];
+	engine->GetGPUSubRegion(threadIndex, filmSubRegion);
 }
 
 void PathOCLOpenCLRenderThread::StartRenderThread() {
@@ -77,6 +73,18 @@ void PathOCLOpenCLRenderThread::StartRenderThread() {
 
 static void PGICUpdateCallBack(CompiledScene *compiledScene) {
 	compiledScene->RecompilePhotonGI();
+}
+
+bool PathOCLOpenCLRenderThread::SplitMustWait(const double spp, const double margin) {
+	auto &s = ((PathOCLRenderEngine *)renderEngine)->multiGPUSplitState;
+
+	std::unique_lock<std::mutex> lock(s.mtx);
+	s.spp[threadIndex] = spp;
+	for (u_int i = 0; i < s.spp.size(); ++i) {
+		if ((i != threadIndex) && !s.done[i] && (spp > s.spp[i] + margin))
+			return true;
+	}
+	return false;
 }
 
 void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
@@ -143,13 +151,23 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 		const u_int bucketSize = engine->oclSampler->sobol.bucketSize;
 		const u_int tileSize = engine->oclSampler->sobol.tileSize;
 		const u_int overlapping = engine->oclSampler->sobol.overlapping;
-		const u_int *subRegion = engine->GetFilm().GetSubRegion();
+		u_int subRegion[4];
+		engine->GetGPUSubRegion(threadIndex, subRegion);
 		const u_int subRegionWidth = subRegion[1] - subRegion[0] + 1;
 		const u_int subRegionHeight = subRegion[3] - subRegion[2] + 1;
 		const u_int tiletWidthCount = (subRegionWidth + tileSize - 1) / tileSize;
 		const u_int tileHeightCount = (subRegionHeight + tileSize - 1) / tileSize;
 		return overlapping * (tiletWidthCount * tileSize * tileHeightCount * tileSize + bucketSize - 1) / bucketSize;
 	};
+
+	// Multi-GPU split
+	const bool split = engine->IsMultiGPUSplitEnabled();
+	double splitPixelCount = 1.0, splitSPP = 0.0, splitBatchSPP = 0.0;
+	if (split) {
+		u_int region[4];
+		engine->GetGPUSubRegion(threadIndex, region);
+		splitPixelCount = double(region[1] - region[0] + 1u) * double(region[3] - region[2] + 1u);
+	}
 
 	while (!stop_token.stop_requested()) {
 		//if (threadIndex == 0)
@@ -199,6 +217,43 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 		totalTransferTime += timeTransferEnd - timeTransferStart;
 
 		//------------------------------------------------------------------
+		// Multi-GPU split: a band that is ahead waits for the others
+		//------------------------------------------------------------------
+
+		if (split && (engine->GetFilm().GetConvergence() != 1.f)) {
+			intersectionDevice.EnqueueReadBuffer(taskStatsBuff, CL_TRUE,
+				sizeof(slg::ocl::pathoclbase::GPUTaskStats) * taskCount, gpuTaskStats.get());
+			double totalCount = 0.0;
+			for (size_t i = 0; i < taskCount; ++i)
+				totalCount += gpuTaskStats[i].sampleCount;
+
+			const double spp = totalCount / splitPixelCount;
+			if (spp > splitSPP) {
+				splitBatchSPP = spp - splitSPP;
+				splitSPP = spp;
+			}
+			if (SplitMustWait(spp, Max(.5, splitBatchSPP))) {
+				// The film must have the samples rendered so far
+				threadFilms[0]->RecvFilm(intersectionDevice);
+				intersectionDevice.FinishQueue();
+				threadFilms[0]->GetFilm().SetSampleCount(totalCount, totalCount, 0.0);
+
+				while (!stop_token.stop_requested() && !engine->pauseMode &&
+						(engine->GetFilm().GetConvergence() != 1.f) &&
+						SplitMustWait(spp, Max(.5, splitBatchSPP))) {
+					// The PhotonGI cache update waits for all the threads
+					if (engine->photonGICache &&
+							engine->photonGICache->Update(threadIndex, engine->GetTotalEyeSPP(), pgicUpdateCallBack)) {
+						InitPhotonGI();
+						SetKernelArgs();
+					}
+					std::this_thread::sleep_for(5ms);
+				}
+				continue;
+			}
+		}
+
+		//------------------------------------------------------------------
 
 		const double timeKernelStart = WallClockTime();
 
@@ -220,6 +275,10 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 		intersectionDevice.FinishQueue();
 		const double timeKernelEnd = WallClockTime();
 		totalKernelTime += timeKernelEnd - timeKernelStart;
+		if (split) {
+			std::unique_lock<std::mutex> lock(engine->multiGPUSplitState.mtx);
+			engine->multiGPUSplitState.activeTime[threadIndex] += timeKernelEnd - timeKernelStart;
+		}
 
 		/*if (threadIndex == 0)
 			SLG_LOG("[DEBUG] transfer time: " << (timeTransferEnd - timeTransferStart) * 1000.0 << "ms "
@@ -262,6 +321,11 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 	threadFilms[0]->RecvFilm(intersectionDevice);
 	intersectionDevice.FinishQueue();
 	
+	if (split) {
+		std::unique_lock<std::mutex> lock(engine->multiGPUSplitState.mtx);
+		engine->multiGPUSplitState.done[threadIndex] = true;
+	}
+
 	threadDone = true;
 
 	// This is done to stop threads pending on barrier wait

@@ -286,6 +286,8 @@ PropertiesUPtr PathOCLRenderEngine::ToProperties(const Properties &cfg) {
 			cfg.Get(GetDefaultProps()->Get("pathocl.fastmat.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("pathocl.elvc.wide.enable")) <<
 			cfg.Get(GetDefaultProps()->Get("pathocl.optix.opacity.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("pathocl.multigpu.split.enable")) <<
+			cfg.Get(GetDefaultProps()->Get("pathocl.multigpu.split.weights")) <<
 			cfg.Get(GetDefaultProps()->Get("opencl.task.count")) <<
 			Sampler::ToProperties(cfg) <<
 			PhotonGICache::ToProperties(cfg);
@@ -309,6 +311,8 @@ PropertiesUPtr PathOCLRenderEngine::GetDefaultProps() {
 			Property("pathocl.fastmat.enable")(false) <<
 			Property("pathocl.elvc.wide.enable")(false) <<
 			Property("pathocl.optix.opacity.enable")(false) <<
+			Property("pathocl.multigpu.split.enable")(false) <<
+			Property("pathocl.multigpu.split.weights")("AUTO") <<
 			Property("opencl.task.count")("AUTO") <<
 			PhotonGICache::GetDefaultProps();
 

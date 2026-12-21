@@ -31,6 +31,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <memory>
+#include <map>
+#include <mutex>
+#include <cmath>
 
 #include <boost/lexical_cast.hpp>
 
@@ -67,6 +70,8 @@ PathOCLBaseRenderEngine::PathOCLBaseRenderEngine(RenderConfigRef rcfg,
 		oclPixelFilter(nullptr), photonGICache(nullptr), lightSamplerSharedData(nullptr) {
 	writeKernelsToFile = false;
 	compileOnly = false;
+	multiGPUSplit = false;
+	multiGPUSplitManual = false;
 
 	//--------------------------------------------------------------------------
 	// Allocate all devices
@@ -365,7 +370,9 @@ void PathOCLBaseRenderEngine::StartLockLess() {
 	//--------------------------------------------------------------------------
 
 	InitGPUTaskConfiguration();
-	
+
+	InitMultiGPUSplit();
+
 	//--------------------------------------------------------------------------
 	// Start OpenCL render threads
 	//--------------------------------------------------------------------------
@@ -407,6 +414,10 @@ void PathOCLBaseRenderEngine::StartLockLess() {
 	renderOCLThreads = compiledThreads;
 	intersectionDevices = compiledIntersectionDevices;
 	oclRenderThreadCount = renderOCLThreads.size();
+
+	// The bands of the skipped devices would stay empty
+	if (multiGPUSplit && (multiGPUSplitWeights.size() != oclRenderThreadCount))
+		throw runtime_error("Multi-GPU split: not all the selected devices can be used");
 
 	for (auto thread : renderOCLThreads) {
 		if (thread->started)
@@ -461,6 +472,9 @@ void PathOCLBaseRenderEngine::StopLockLess() {
 		}
     }
 
+	if (multiGPUSplit)
+		UpdateMultiGPUSplitWeights();
+
 	delete compiledScene;
 	compiledScene = nullptr;
 	delete photonGICache;
@@ -487,6 +501,9 @@ void PathOCLBaseRenderEngine::EndSceneEditLockLess(const EditActionList &editAct
 		lightSamplerSharedData->Reset();
 	compiledScene->Recompile(editActions);
 
+	if (multiGPUSplit)
+		multiGPUSplitState.Reset(oclRenderThreadCount);
+
 	for (size_t i = 0; i < renderOCLThreads.size(); ++i) {
 		renderOCLThreads[i]->intersectionDevice.PushThreadCurrentDevice();
 		renderOCLThreads[i]->EndSceneEdit(editActions);
@@ -494,6 +511,176 @@ void PathOCLBaseRenderEngine::EndSceneEditLockLess(const EditActionList &editAct
 	}
 	for (size_t i = 0; i < renderNativeThreads.size(); ++i)
 		renderNativeThreads[i]->EndSceneEdit(editActions);
+}
+
+//------------------------------------------------------------------------------
+// Multi-GPU split: every GPU renders its own band of rows
+//
+// pathocl.multigpu.split.weights is "AUTO" or one weight for each GPU, for
+// example "0.64 0.36". In AUTO mode, the first rendering uses an estimate from
+// the GPU type, the next ones the time needed by each GPU (kept while the
+// process runs).
+//------------------------------------------------------------------------------
+
+namespace {
+
+std::mutex splitStoreMutex;
+std::map<std::string, std::vector<double> > splitStore;
+
+void NormalizeWeights(std::vector<double> &w) {
+	double sum = 0.0;
+	for (const double v : w)
+		sum += v;
+	for (double &v : w)
+		v = (sum > 0.0) ? (v / sum) : (1.0 / w.size());
+}
+
+}
+
+void PathOCLBaseRenderEngine::MultiGPUSplitState::Reset(const u_int count) {
+	std::unique_lock<std::mutex> lock(mtx);
+	spp.assign(count, 0.0);
+	activeTime.assign(count, 0.0);
+	done.assign(count, false);
+}
+
+std::string PathOCLBaseRenderEngine::GetMultiGPUSplitKey() const {
+	std::string key;
+	for (size_t i = 0; i < multiGPUSplitWeights.size(); ++i)
+		key += intersectionDevices[i].get().GetName() + "|";
+	return key;
+}
+
+void PathOCLBaseRenderEngine::InitMultiGPUSplit() {
+	multiGPUSplit = false;
+	multiGPUSplitManual = false;
+
+	auto& cfg = renderConfig.GetConfig();
+	if (compileOnly || !cfg.Get(Property("pathocl.multigpu.split.enable")(false)).Get<bool>())
+		return;
+
+	const u_int *subRegion = GetFilm().GetSubRegion();
+	const u_int height = subRegion[3] - subRegion[2] + 1u;
+	string reason;
+	if (GetType() != PATHOCL)
+		reason = "it requires PATHOCL";
+	else if (oclRenderThreadCount < 2)
+		reason = "it requires at least 2 GPUs";
+	else if (height < 16u * oclRenderThreadCount)
+		reason = "the image is too small";
+	if (!reason.empty()) {
+		SLG_LOG("[MultiGPUSplit] Disabled: " << reason);
+		return;
+	}
+
+	multiGPUSplit = true;
+	multiGPUSplitWeights.assign(oclRenderThreadCount, 1.0);
+
+	// Weights: from the user, from an earlier rendering or an estimate
+	std::vector<double> weights;
+	string source = "manual";
+	const string cfgWeights = cfg.Get(Property("pathocl.multigpu.split.weights")("AUTO")).Get<string>();
+	if (cfgWeights != "AUTO") {
+		std::istringstream ss(cfgWeights);
+		double v;
+		while (ss >> v)
+			weights.push_back(Max(v, 0.0));
+		multiGPUSplitManual = (weights.size() == oclRenderThreadCount);
+		if (!multiGPUSplitManual) {
+			SLG_LOG("[MultiGPUSplit] One weight for each GPU is required, using AUTO");
+			weights.clear();
+		}
+	}
+	if (weights.empty()) {
+		std::unique_lock<std::mutex> lock(splitStoreMutex);
+		const auto it = splitStore.find(GetMultiGPUSplitKey());
+		if (it != splitStore.end()) {
+			weights = it->second;
+			source = "measured in the last rendering";
+		}
+	}
+	if (weights.empty()) {
+		source = "estimate from the GPU type";
+		for (size_t i = 0; i < oclRenderThreadCount; ++i) {
+			const DeviceDescription &desc = intersectionDevices[i].get().GetDeviceDesc();
+			double w = Max(1, desc.GetComputeUnits());
+#if !defined(LUXRAYS_DISABLE_CUDA)
+			if (const CUDADeviceDescription *cudaDesc = dynamic_cast<const CUDADeviceDescription *>(&desc)) {
+				// GetComputeUnits() is not the number of streaming multiprocessors
+				int smCount = 0;
+				if ((cuDeviceGetAttribute(&smCount, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT,
+						const_cast<CUDADeviceDescription *>(cudaDesc)->GetCUDADevice()) == CUDA_SUCCESS) && (smCount > 0))
+					w = smCount;
+				// About 1.5x faster for each SM from Ampere on (measured, RTX 3090 / 2080 Ti)
+				if (cudaDesc->GetCUDAComputeCapabilityMajor() >= 8)
+					w *= 1.5;
+			}
+#endif
+			weights.push_back(w);
+		}
+	}
+
+	NormalizeWeights(weights);
+	multiGPUSplitWeights = weights;
+	SLG_LOG("[MultiGPUSplit] Enabled, weights: " << source);
+	ComputeMultiGPUSplitRows();
+	multiGPUSplitState.Reset(oclRenderThreadCount);
+}
+
+void PathOCLBaseRenderEngine::ComputeMultiGPUSplitRows() {
+	const u_int *subRegion = GetFilm().GetSubRegion();
+	const u_int height = subRegion[3] - subRegion[2] + 1u;
+	const u_int count = multiGPUSplitWeights.size();
+	const u_int minRows = 8u;
+
+	multiGPUSplitRows.assign(count + 1u, 0u);
+	double acc = 0.0;
+	for (u_int i = 1; i < count; ++i) {
+		acc += multiGPUSplitWeights[i - 1u];
+		multiGPUSplitRows[i] = Min(Max(static_cast<u_int>(std::lround(acc * height)),
+				multiGPUSplitRows[i - 1u] + minRows), height - (count - i) * minRows);
+	}
+	multiGPUSplitRows[count] = height;
+
+	for (u_int i = 0; i < count; ++i)
+		SLG_LOG("[MultiGPUSplit] " << intersectionDevices[i].get().GetName() << ": rows " <<
+				(subRegion[2] + multiGPUSplitRows[i]) << "-" << (subRegion[2] + multiGPUSplitRows[i + 1u] - 1u));
+}
+
+void PathOCLBaseRenderEngine::GetGPUSubRegion(const u_int index, u_int region[4]) const {
+	const u_int *subRegion = GetFilm().GetSubRegion();
+	copy(subRegion, subRegion + 4, region);
+	if (multiGPUSplit) {
+		region[2] = subRegion[2] + multiGPUSplitRows.at(index);
+		region[3] = subRegion[2] + multiGPUSplitRows.at(index + 1u) - 1u;
+	}
+}
+
+void PathOCLBaseRenderEngine::UpdateMultiGPUSplitWeights() {
+	std::vector<double> times;
+	{
+		std::unique_lock<std::mutex> lock(multiGPUSplitState.mtx);
+		times = multiGPUSplitState.activeTime;
+	}
+	if (multiGPUSplitManual || (times.size() != multiGPUSplitWeights.size()))
+		return;
+
+	std::vector<double> weights(times.size());
+	for (size_t i = 0; i < times.size(); ++i) {
+		SLG_LOG("[MultiGPUSplit] " << intersectionDevices[i].get().GetName() << ": weight " <<
+				multiGPUSplitWeights[i] << ", rendering time " << times[i] << " secs");
+		// Too short to be measured
+		if (times[i] < 5.0)
+			return;
+		weights[i] = multiGPUSplitWeights[i] / times[i];
+	}
+	NormalizeWeights(weights);
+	// The content of the bands changes with their size: move only a part of the way
+	for (size_t i = 0; i < times.size(); ++i)
+		weights[i] = 0.3 * multiGPUSplitWeights[i] + 0.7 * weights[i];
+
+	std::unique_lock<std::mutex> lock(splitStoreMutex);
+	splitStore[GetMultiGPUSplitKey()] = weights;
 }
 
 bool PathOCLBaseRenderEngine::HasDone() const {

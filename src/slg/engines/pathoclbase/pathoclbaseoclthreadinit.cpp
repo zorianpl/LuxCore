@@ -374,7 +374,8 @@ void PathOCLBaseOCLRenderThread::InitGPUTaskBuffer() {
 }
 
 void PathOCLBaseOCLRenderThread::InitSamplerSharedDataBuffer() {
-	const u_int *subRegion = renderEngine->GetFilm().GetSubRegion();
+	u_int subRegion[4];
+	renderEngine->GetGPUSubRegion(threadIndex, subRegion);
 	const u_int filmRegionPixelCount = (subRegion[1] - subRegion[0] + 1) * (subRegion[3] - subRegion[2] + 1);
 
 	size_t size = 0;
