@@ -22,6 +22,7 @@
 #include "slg/scene/scene.h"
 #include "slg/cameras/camera.h"
 #if !defined(LUXRAYS_DISABLE_CUDA)
+#include <unordered_map>
 #include "luxrays/accelerators/optixaccel.h"
 #include "luxrays/core/exttrianglemesh.h"
 #include "slg/imagemap/resizepolicies/resizepolicies.h"
@@ -39,6 +40,17 @@ using namespace slg;
 //------------------------------------------------------------------------------
 
 #if !defined(LUXRAYS_DISABLE_CUDA)
+static bool HasZeroOpacityTexel(const OptixOpacityData::Map &map) {
+	// With repeat and non-negative interpolation weights, all contributing
+	// texels must be black for a zero result. Ignore the file alpha channel.
+	const auto *p = static_cast<const unsigned char *>(map.pixels);
+	const size_t count = size_t(map.width) * map.height;
+	for (size_t i = 0; i < count; ++i, p += map.channels)
+		if (!p[0] && (map.channels < 3 || (!p[1] && !p[2])))
+			return true;
+	return false;
+}
+
 static bool GetOptixOpacityMap(const SceneObject &obj, OptixOpacityData::Map &out) {
 	const auto &mat = obj.GetMaterial();
 	// Only these materials use the default transparency test in this trial.
@@ -112,10 +124,22 @@ void Scene::Preprocess(Context& ctx, const u_int filmWidth, const u_int filmHeig
 				imgMapCache.GetImageResizePolicy()->GetType() == POLICY_NONE) {
 			auto data = std::make_shared<OptixOpacityData>();
 			data->maps.resize(objDefs.GetSize());
+			std::unordered_map<const void *, bool> hasZero;
 			u_int count = 0;
-			for (u_int i = 0; i < objDefs.GetSize(); ++i)
-				if (GetOptixOpacityMap(objDefs.GetSceneObject(i), data->maps[i]))
-					++count;
+			for (u_int i = 0; i < objDefs.GetSize(); ++i) {
+				OptixOpacityData::Map map;
+				if (!GetOptixOpacityMap(objDefs.GetSceneObject(i), map))
+					continue;
+				// Test once per storage, not once per instance. All-white
+				// masks are common even on apparently transparent foliage.
+				auto [it, inserted] = hasZero.try_emplace(map.pixels, false);
+				if (inserted)
+					it->second = HasZeroOpacityTexel(map);
+				if (map.gain != 0.f && !it->second)
+					continue;
+				data->maps[i] = map;
+				++count;
+			}
 			SDL_LOG("OptiX opacity candidates: " << count << "/" << objDefs.GetSize());
 			if (count)
 				dataSet->SetOptixOpacity(std::move(data));
