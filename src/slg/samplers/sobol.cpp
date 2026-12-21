@@ -362,7 +362,9 @@ PropertiesUPtr SobolSampler::ToProperties(const Properties &cfg) {
 			cfg.Get(GetDefaultProps()->Get("sampler.sobol.bucketsize")) <<
 			cfg.Get(GetDefaultProps()->Get("sampler.sobol.tilesize")) <<
 			cfg.Get(GetDefaultProps()->Get("sampler.sobol.supersampling")) <<
-			cfg.Get(GetDefaultProps()->Get("sampler.sobol.overlapping"));
+			cfg.Get(GetDefaultProps()->Get("sampler.sobol.overlapping")) <<
+			cfg.Get(GetDefaultProps()->Get("sampler.sobol.pattern")) <<
+			cfg.Get(GetDefaultProps()->Get("sampler.sobol.pattern.length"));
 	return props;
 }
 
@@ -396,6 +398,8 @@ slg::ocl::Sampler *SobolSampler::FromPropertiesOCL(const Properties &cfg) {
 	oclSampler->sobol.tileSize = RoundUpPow2(cfg.Get(GetDefaultProps()->Get("sampler.sobol.tilesize")).Get<u_int>());
 	oclSampler->sobol.superSampling = cfg.Get(GetDefaultProps()->Get("sampler.sobol.supersampling")).Get<u_int>();
 	oclSampler->sobol.overlapping = cfg.Get(GetDefaultProps()->Get("sampler.sobol.overlapping")).Get<u_int>();
+	oclSampler->sobol.pattern = cfg.Get(GetDefaultProps()->Get("sampler.sobol.pattern")).Get<u_int>();
+	oclSampler->sobol.patternLength = RoundUpPow2(Max(1u, cfg.Get(GetDefaultProps()->Get("sampler.sobol.pattern.length")).Get<u_int>()));
 
 	return oclSampler;
 }
@@ -419,7 +423,9 @@ PropertiesUPtr SobolSampler::GetDefaultProps() {
 			Property("sampler.sobol.bucketsize")(16) <<
 			Property("sampler.sobol.tilesize")(16) <<
 			Property("sampler.sobol.supersampling")(1) <<
-			Property("sampler.sobol.overlapping")(1);
+			Property("sampler.sobol.overlapping")(1) <<
+			Property("sampler.sobol.pattern")(0) <<
+			Property("sampler.sobol.pattern.length")(128);
 
 	return props;
 }

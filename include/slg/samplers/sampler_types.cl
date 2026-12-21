@@ -134,6 +134,8 @@ typedef struct {
 		struct {
 			float adaptiveStrength, adaptiveUserImportanceWeight;
 			unsigned int bucketSize, tileSize, superSampling, overlapping;
+			// 0 = classic, 1 = classic with per pixel seeds, 2 = Owen scrambled, 3 = blue noise
+			unsigned int pattern, patternLength;
 		} sobol;
 		struct {
 			float largeMutationProbability, imageMutationRange;
