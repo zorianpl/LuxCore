@@ -95,6 +95,15 @@ public:
 	);
 
 private:
+	bool CompileImage(const std::vector<std::string> &kernelsParameters,
+		const std::string &kernelSource, const std::string &programName,
+		std::unique_ptr<char[]> *image, size_t *imageSize, bool *cached,
+		std::string *error, bool cubin);
+	bool CompileForArch(const std::vector<std::string> &kernelsParameters,
+		const std::string &kernelSource, const std::string &programName,
+		std::unique_ptr<char[]> *image, size_t *imageSize, bool *cached,
+		std::string *error, bool cubin, const std::string &architecture);
+
 	std::string appName;
 	
 	// Thread safety

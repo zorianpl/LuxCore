@@ -17,6 +17,8 @@
  ***************************************************************************/
 
 #include <memory>
+#include <cstdlib>
+#include <sstream>
 #if !defined(LUXRAYS_DISABLE_CUDA)
 
 #include <iostream>
@@ -71,9 +73,10 @@ static std::string GetCuda10Architecture() {
 // cudaKernelCache
 //------------------------------------------------------------------------------
 
-bool cudaKernelCache::ForcedCompilePTX(
+static bool ForcedCompileImage(
 	const std::vector<std::string> &kernelsParameters, const std::string &kernelSource,
-	const std::string &programName, std::unique_ptr<char[]> * ptx, std::size_t *ptxSize, std::string *error
+	const std::string &programName, std::unique_ptr<char[]> *ptx, std::size_t *ptxSize,
+	std::string *error, const bool cubin, const std::string &architecture
 ) {
 	if (error)
 		*error = "";
@@ -85,9 +88,8 @@ bool cudaKernelCache::ForcedCompilePTX(
 	cudaOpts.push_back("--device-as-default-execution-space");
 	//cudaOpts.push_back("--disable-warnings");
 
-        // Set target architecture, based on current device's capability
-        std::string targetArch = "--gpu-architecture=compute_" + GetCuda10Architecture();
-        cudaOpts.push_back(targetArch.c_str());
+	const std::string targetArch = (cubin ? "--gpu-architecture=sm_" : "--gpu-architecture=compute_") + architecture;
+	cudaOpts.push_back(targetArch.c_str());
 
 	// To display warning numbers
 	cudaOpts.push_back("-Xcudafe");
@@ -105,9 +107,11 @@ bool cudaKernelCache::ForcedCompilePTX(
 	cudaOpts.push_back("-Xcudafe");
 	cudaOpts.push_back("--diag_suppress=68");
 
-	// Accelerate compilation
-	cudaOpts.push_back("--Ofast-compile=min"); // Requires nvrtc 12.9+
-	cudaOpts.push_back("--split-compile=0");
+	// Use full optimization for reusable native kernels.
+	if (!cubin) {
+		cudaOpts.push_back("--Ofast-compile=min"); // Requires nvrtc 12.9+
+		cudaOpts.push_back("--split-compile=0");
+	}
 
 	// Enable debug info
 	//cudaOpts.push_back("-G");
@@ -130,19 +134,27 @@ bool cudaKernelCache::ForcedCompilePTX(
 	auto log = std::make_unique<char[]>(logSize);
 	CHECK_NVRTC_ERROR(nvrtcGetProgramLog(prog, log.get()));
 
-	*error = std::string(log.get());
+	if (error)
+		*error = std::string(log.get());
 
-	if (compilationResult != NVRTC_SUCCESS)
+	if (compilationResult != NVRTC_SUCCESS) {
+		CHECK_NVRTC_ERROR(nvrtcDestroyProgram(&prog));
 		return false;
+	}
 
-	// Obtain PTX from the program.
-	CHECK_NVRTC_ERROR(nvrtcGetPTXSize(prog, ptxSize));
+	CHECK_NVRTC_ERROR((cubin ? nvrtcGetCUBINSize : nvrtcGetPTXSize)(prog, ptxSize));
 	*ptx = std::make_unique<char[]>(*ptxSize);
-	CHECK_NVRTC_ERROR(nvrtcGetPTX(prog, ptx->get()));
+	CHECK_NVRTC_ERROR((cubin ? nvrtcGetCUBIN : nvrtcGetPTX)(prog, ptx->get()));
 
 	CHECK_NVRTC_ERROR(nvrtcDestroyProgram(&prog));
 
 	return true;
+}
+
+bool cudaKernelCache::ForcedCompilePTX(const std::vector<std::string> &params,
+		const std::string &source, const std::string &name, std::unique_ptr<char[]> *ptx,
+		std::size_t *size, std::string *error) {
+	return ForcedCompileImage(params, source, name, ptx, size, error, false, GetCuda10Architecture());
 }
 
 //------------------------------------------------------------------------------
@@ -178,6 +190,47 @@ cudaKernelPersistentCache::~cudaKernelPersistentCache() {
 bool cudaKernelPersistentCache::CompilePTX(const std::vector<std::string> &kernelsParameters,
 		const std::string &kernelSource, const std::string &programName,
 		std::unique_ptr<char[]> *ptx, std::size_t *ptxSize, bool *cached, std::string *error) {
+	// OptiX consumes PTX regardless of the native CUDA module preference.
+	return CompileImage(kernelsParameters, kernelSource, programName, ptx, ptxSize, cached, error, false);
+}
+
+static bool UseNativeImages() {
+	const char *native = std::getenv("LUXCORE_CUDA_CUBIN");
+	return native && std::string(native) == "1" && nvrtcGetCUBINSize && nvrtcGetCUBIN;
+}
+
+bool cudaKernelPersistentCache::CompileImage(const std::vector<std::string> &params,
+		const std::string &source, const std::string &name,
+		std::unique_ptr<char[]> *image, std::size_t *size, bool *cached,
+		std::string *error, const bool cubin) {
+	const std::string current = GetCuda10Architecture();
+	const char *extra = std::getenv("LUXCORE_CUDA_CUBIN_ARCHS");
+	if (extra && UseNativeImages()) {
+		// Generate companion images without loading them on the current GPU.
+		// This includes PTX for OptiX, which uses a separate cache entry.
+		std::istringstream archs(extra);
+		std::string arch;
+		while (std::getline(archs, arch, ',')) {
+			boost::trim(arch);
+			if (arch.empty() || arch == current)
+				continue;
+			if (arch.size() > 3 || arch.find_first_not_of("0123456789") != std::string::npos)
+				throw std::runtime_error("Invalid LUXCORE_CUDA_CUBIN_ARCHS entry: " + arch);
+			std::unique_ptr<char[]> other;
+			std::size_t otherSize;
+			bool hit;
+			std::string log;
+			if (!CompileForArch(params, source, name, &other, &otherSize, &hit, &log, cubin, arch))
+				throw std::runtime_error("NVRTC compilation failed for extra architecture " + arch + ": " + log);
+		}
+	}
+	return CompileForArch(params, source, name, image, size, cached, error, cubin, current);
+}
+
+bool cudaKernelPersistentCache::CompileForArch(const std::vector<std::string> &kernelsParameters,
+		const std::string &kernelSource, const std::string &programName,
+		std::unique_ptr<char[]> *ptx, std::size_t *ptxSize, bool *cached, std::string *error,
+		const bool cubin, const std::string &architecture) {
 	if (error)
 		*error = "";
 
@@ -187,7 +240,8 @@ bool cudaKernelPersistentCache::CompilePTX(const std::vector<std::string> &kerne
 			oclKernelPersistentCache::HashString(oclKernelPersistentCache::ToOptsString(kernelsParameters))
 			+ "-" +
 			oclKernelPersistentCache::HashString(kernelSource) +
-                        "_compute_" + GetCuda10Architecture() + ".ptx";
+			(cubin ? "_full_sm_" + architecture + ".cubin" :
+					"_compute_" + architecture + ".ptx");
 	const std::filesystem::path dirPath = GetCacheDir(appName);
 	const std::filesystem::path filePath = dirPath / kernelName;
 	const std::string fileName = filePath.generic_string();
@@ -226,26 +280,19 @@ bool cudaKernelPersistentCache::CompilePTX(const std::vector<std::string> &kerne
 				file.close();
 
 				// Check the binary hash
-				if (hashBin != oclKernelPersistentCache::HashBin(ptx->get(), *ptxSize)) {
-					// Something wrong in the file, remove the file and retry
-					std::filesystem::remove(filePath);
-					return CompilePTX(kernelsParameters, kernelSource, programName, ptx, ptxSize, cached, error);
-				} else {
+				if (hashBin == oclKernelPersistentCache::HashBin(ptx->get(), *ptxSize)) {
 					*cached = true;
 
 					return true;
 				}
-			} else {
-				// Something wrong in the file, remove the file and retry
-				std::filesystem::remove(filePath);
-				return CompilePTX(kernelsParameters, kernelSource, programName, ptx, ptxSize, cached, error);
 			}
+			// Treat invalid entries as misses. Do not recurse while holding cacheMutex.
 		}
 	}
 
 	// It isn't available, compile the source
 	// Create the file only if the binaries include something
-	if (ForcedCompilePTX(kernelsParameters, kernelSource, programName, ptx, ptxSize, error)) {
+	if (ForcedCompileImage(kernelsParameters, kernelSource, programName, ptx, ptxSize, error, cubin, architecture)) {
 		// Add the kernel to the cache (thread-safe)
 		std::lock_guard<std::mutex> lock(cacheMutex);
 
@@ -282,6 +329,17 @@ CUmodule cudaKernelPersistentCache::Compile(const std::vector<std::string> &kern
 		bool *cached, std::string *error) {
 	std::unique_ptr<char[]> ptx;
 	std::size_t ptxSize;
+	if (UseNativeImages()) {
+		if (CompileImage(kernelsParameters, kernelSource, programName, &ptx, &ptxSize, cached, error, true)) {
+			CUmodule module;
+			const CUresult rc = cuModuleLoadDataEx(&module, ptx.get(), 0, nullptr, nullptr);
+			if (rc == CUDA_SUCCESS)
+				return module;
+			if (rc != CUDA_ERROR_INVALID_IMAGE && rc != CUDA_ERROR_NO_BINARY_FOR_GPU)
+				CHECK_CUDA_ERROR(rc);
+		}
+		std::cerr << "CUDA: falling back to PTX for " << programName << std::endl;
+	}
 	if (CompilePTX(kernelsParameters, kernelSource, programName, &ptx, &ptxSize, cached, error)) {
 		CUmodule module;
 		CHECK_CUDA_ERROR(cuModuleLoadDataEx(&module, ptx.get(), 0, 0, 0));
