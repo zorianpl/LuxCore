@@ -46,10 +46,6 @@ using namespace oneapi::tbb;
 
 BOOST_CLASS_EXPORT_IMPLEMENT(slg::IntelOIDN)
 
-void errorCallback(void* userPtr, lux::oidn::Error error, const char* message) {
-  throw std::runtime_error(message);
-}
-
 IntelOIDN::IntelOIDN(const string ft, const int m, const float s, const bool pref,
 		const float fs, const bool legacy) {
 	filterType = ft;
@@ -168,20 +164,21 @@ void IntelOIDN::FilterImage(const string &imageName,
 		const float *albedoBuffer, const float *normalBuffer,
 		const u_int width, const u_int height, const bool cleanAux, const char *auxInput) const {
 
-    lux::oidn::DeviceRef device = lux::oidn::newDevice(lux::oidn::DeviceType::CPU);
-
-    const char* errorMessage2;
-
-    if (device.getError(errorMessage2) != lux::oidn::Error::None) {
-      throw std::runtime_error(errorMessage2);
-    }
-
-    device.setErrorFunction(errorCallback);
-    device.set("verbose", 3);
+	auto device = lux::oidn::newDevice(lux::oidn::DeviceType::CPU);
+	// Report errors to the caller without throwing across an OIDN callback.
+	const auto checkError = [&]() {
+		const char *message = nullptr;
+		if (device.getError(message) != lux::oidn::Error::None)
+			throw std::runtime_error(message ? message : "OIDN device error");
+	};
+	checkError();
+	device.set("verbose", 3);
 	device.set("setAffinity", false);
-    device.commit();
+	device.commit();
+	checkError();
 
 	auto filter = device.newFilter(auxInput ? "RT" : filterType.c_str());
+	checkError();
 	const auto bindInput = [&](const char *name, const float *data) {
 		filter.setImage(name, const_cast<float *>(data), lux::oidn::Format::Float3, width, height);
 	};
@@ -201,16 +198,14 @@ void IntelOIDN::FilterImage(const string &imageName,
 		}
 	}
 	filter.setImage("output", dstBuffer, lux::oidn::Format::Float3, width, height);
-    filter.commit();
+	filter.commit();
+	checkError();
 
-    SLG_LOG("IntelOIDNPlugin executing " + imageName + " filter");
+	SLG_LOG("IntelOIDNPlugin executing " + imageName + " filter");
 	const double startTime = WallClockTime();
-    filter.execute();
+	filter.execute();
+	checkError();
 	SLG_LOG("IntelOIDNPlugin " + imageName + " filter took: " << (boost::format("%.1f") % (WallClockTime() - startTime)) << "secs");
-
-    const char *errorMessage;
-    if (device.getError(errorMessage) != lux::oidn::Error::None)
-         SLG_LOG("IntelOIDNPlugin " + imageName + " filtering error: " << errorMessage);
 }
 
 
@@ -219,8 +214,9 @@ IntelOIDN::float_buffer IntelOIDN::PrepareBuffer (
 	const GenericFrameBuffer<4, 1, float>& channel,
 	const u_int width,
 	const u_int height,
-	bool enablePrefiltering
+	bool &cleaned
 ) const {
+	cleaned = false;
 	float_buffer tmpBuffer(width * height * 3);
 
 	// Extract channel
@@ -245,6 +241,7 @@ IntelOIDN::float_buffer IntelOIDN::PrepareBuffer (
 			FilterImage(imageName, tmpBuffer.data(), outBuffer.data(), nullptr,
 					nullptr, width, height, false, imageName.c_str());
 		}
+		cleaned = true;
 		return outBuffer;
 	} catch (const std::exception &e) {
 		SLG_LOG("[IntelOIDNPlugin] WARNING: prefiltering " << imageName
@@ -280,6 +277,7 @@ void IntelOIDN::Apply(Film &film, const u_int index) {
 	}
 	float_buffer albedoBuffer;
 	float_buffer normalBuffer;
+	bool albedoClean = false, normalClean = false;
 
 	// Prepare functions
 	auto prepareAlbedo = [&]() {
@@ -288,7 +286,7 @@ void IntelOIDN::Apply(Film &film, const u_int index) {
 			*film.channel_ALBEDO,
 			width,
 			height,
-			enablePrefiltering
+			albedoClean
 		);
 	};
 
@@ -298,34 +296,31 @@ void IntelOIDN::Apply(Film &film, const u_int index) {
 			*film.channel_AVG_SHADING_NORMAL,
 			width,
 			height,
-			enablePrefiltering
+			normalClean
 		);
 	};
 
 	SLG_LOG("IntelOIDNPlugin preparing inputs");
-    if (film.HasChannel(Film::ALBEDO)) {
-        if (film.HasChannel(Film::AVG_SHADING_NORMAL)) {
+	if (film.HasChannel(Film::ALBEDO)) {
+		if (film.HasChannel(Film::AVG_SHADING_NORMAL)) {
 			// Prepare both (and parallelize)
 			tbb::parallel_invoke(prepareAlbedo, prepareNormal);
 		} else {
 			// Prepare only albedo
 			SLG_LOG("[IntelOIDNPlugin] Warning: AVG_SHADING_NORMAL AOV not found");
 			prepareAlbedo();
-			normalBuffer = float_buffer(3 * pixelCount);
 		}
 	} else {
 		SLG_LOG("[IntelOIDNPlugin] Warning: ALBEDO AOV not found");
-		albedoBuffer = float_buffer(3 * pixelCount);
-		normalBuffer = float_buffer(3 * pixelCount);
 	}
 
-
-	SLG_LOG("IntelOIDNPlugin filtering image");
+	const bool cleanAux = albedoClean && (normalBuffer.empty() || normalClean);
+	SLG_LOG("IntelOIDNPlugin filtering image (cleanAux=" << cleanAux << ")");
 	try {
 		FilterImage("Image Pipeline", inputBuffer, &outputBuffer[0],
-				(albedoBuffer.size() > 0) ? &albedoBuffer[0] : nullptr,
-				(normalBuffer.size() > 0) ? &normalBuffer[0] : nullptr,
-				width, height, enablePrefiltering);
+				albedoBuffer.empty() ? nullptr : albedoBuffer.data(),
+				normalBuffer.empty() ? nullptr : normalBuffer.data(),
+				width, height, cleanAux);
 	} catch (std::exception &e) {
 		// The OIDN CPU device may fail to initialize (e.g. its device module
 		// failed to register): don't kill the whole render, just skip denoising
