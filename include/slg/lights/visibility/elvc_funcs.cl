@@ -39,10 +39,23 @@ OPENCL_FORCE_INLINE __global const ELVCacheEntry* restrict EnvLightVisibilityCac
 	while (currentNode < stopNode) {
 		__global const IndexBVHArrayNode* restrict node = &elvcBVHNodes[currentNode];
 
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_ELVC_WIDE)
+		// Nodes start at the base of a dedicated CUDA allocation, stride 32.
+		static_assert(sizeof(IndexBVHArrayNode) == 2 * sizeof(uint4), "Unexpected ELVC node layout");
+		const uint4 *words = reinterpret_cast<const uint4 *>(node);
+		const uint4 lo = __ldg(words);
+		const uint4 hi = __ldg(words + 1);
+		const uint nodeData = hi.z;
+#else
 		const uint nodeData = node->nodeData;
+#endif
 		if (IndexBVHNodeData_IsLeaf(nodeData)) {
 			// It is a leaf, check the entry
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_ELVC_WIDE)
+			__global const ELVCacheEntry* restrict entry = &elvcAllEntries[lo.x];
+#else
 			__global const ELVCacheEntry* restrict entry = &elvcAllEntries[node->entryLeaf.entryIndex];
+#endif
 
 			const float distance2 = DistanceSquared(p, VLOAD3F(&entry->p.x));
 			if ((distance2 <= nearestDistance2) &&
@@ -60,9 +73,15 @@ OPENCL_FORCE_INLINE __global const ELVCacheEntry* restrict EnvLightVisibilityCac
 			++currentNode;
 		} else {
 			// It is a node, check the bounding box
+#if defined(LUXRAYS_CUDA_DEVICE) && defined(SLG_ELVC_WIDE)
+			if (p.x >= __uint_as_float(lo.x) && p.x <= __uint_as_float(lo.w) &&
+					p.y >= __uint_as_float(lo.y) && p.y <= __uint_as_float(hi.x) &&
+					p.z >= __uint_as_float(lo.z) && p.z <= __uint_as_float(hi.y))
+#else
 			if (p.x >= node->bvhNode.bboxMin[0] && p.x <= node->bvhNode.bboxMax[0] &&
 					p.y >= node->bvhNode.bboxMin[1] && p.y <= node->bvhNode.bboxMax[1] &&
 					p.z >= node->bvhNode.bboxMin[2] && p.z <= node->bvhNode.bboxMax[2])
+#endif
 				++currentNode;
 			else {
 				// I don't need to use IndexBVHNodeData_GetSkipIndex() here because

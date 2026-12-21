@@ -131,6 +131,8 @@ void PathOCLBaseOCLRenderThread::InitKernels() {
 			kernelsParameters.push_back("-D SLG_FAST_SHADOW");
 		if (cfg.Get(Property("pathocl.fastmat.enable")(false)).Get<bool>())
 			kernelsParameters.push_back("-D SLG_FAST_MAT");
+		if (cfg.Get(Property("pathocl.elvc.wide.enable")(false)).Get<bool>())
+			kernelsParameters.push_back("-D SLG_ELVC_WIDE");
 	}
 
 	if (compactionMask) {
