@@ -65,6 +65,8 @@ public:
 		std::vector<double> spp;
 		std::vector<double> activeTime; // seconds spent rendering (not waiting)
 		std::vector<bool> done;
+		// Sobol pass at the halt, -1 = not known yet
+		std::vector<long long> haltPass;
 
 		void Reset(const u_int count);
 	};

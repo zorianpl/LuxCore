@@ -542,6 +542,7 @@ void PathOCLBaseRenderEngine::MultiGPUSplitState::Reset(const u_int count) {
 	spp.assign(count, 0.0);
 	activeTime.assign(count, 0.0);
 	done.assign(count, false);
+	haltPass.assign(count, -1);
 }
 
 std::string PathOCLBaseRenderEngine::GetMultiGPUSplitKey() const {

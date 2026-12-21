@@ -87,6 +87,20 @@ bool PathOCLOpenCLRenderThread::SplitMustWait(const double spp, const double mar
 	return false;
 }
 
+bool PathOCLOpenCLRenderThread::SplitCanHalt(const long long haltPass, const long long pass) {
+	auto &s = ((PathOCLRenderEngine *)renderEngine)->multiGPUSplitState;
+
+	std::unique_lock<std::mutex> lock(s.mtx);
+	s.haltPass[threadIndex] = haltPass;
+	long long last = haltPass;
+	for (u_int i = 0; i < s.haltPass.size(); ++i) {
+		if ((s.haltPass[i] < 0) && !s.done[i])
+			return false;
+		last = Max(last, s.haltPass[i]);
+	}
+	return pass > last;
+}
+
 void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 	//SLG_LOG("[PathOCLRenderThread::" << threadIndex << "] Rendering thread started");
 
@@ -302,8 +316,14 @@ void PathOCLOpenCLRenderThread::RenderThreadImpl(std::stop_token stop_token) {
 				sobolBucketCount = computeSobolBucketCount();
 				haltCyclePass = readSobolBucketIndex() / sobolBucketCount;
 				haltCyclePending = true;
-			} else if (readSobolBucketIndex() / sobolBucketCount > haltCyclePass)
-				break;
+				// All the bands stop after the same pass
+				if (split)
+					SplitCanHalt(haltCyclePass, haltCyclePass);
+			} else {
+				const auto pass = readSobolBucketIndex() / sobolBucketCount;
+				if (split ? SplitCanHalt(haltCyclePass, pass) : (pass > haltCyclePass))
+					break;
+			}
 		}
 
 		if (engine->photonGICache) {

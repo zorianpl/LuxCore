@@ -48,6 +48,9 @@ protected:
 
 	// Multi-GPU split: true if this band is ahead of the others
 	bool SplitMustWait(const double spp, const double margin);
+	// Multi-GPU split: true if all the bands have the same number of Sobol passes to finish
+	// and this one has finished them
+	bool SplitCanHalt(const long long haltPass, const long long pass);
 };
 
 //------------------------------------------------------------------------------
