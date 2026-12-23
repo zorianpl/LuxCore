@@ -1128,6 +1128,8 @@ static void Film_ApplyOIDN(
 	FilmImpl & film,
 	const size_t imagePipelineIndex
 ) {
+	// OIDN can take seconds: let other Python threads (e.g. the Blender UI) run meanwhile
+	py::gil_scoped_release release;
 	film.ApplyOIDN(imagePipelineIndex);
 }
 
