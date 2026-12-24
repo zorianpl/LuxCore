@@ -76,7 +76,7 @@ typedef enum {
 	// Fresnel textures
 	FRESNELCOLOR_TEX, FRESNELCONST_TEX,
 	// 3D Gaussian splats
-	GAUSSIANSPLAT_TEX
+	GAUSSIANSPLAT_TEX, GAUSSIANSPLATCOLOR_TEX
 } TextureType;
 
 typedef struct {
@@ -379,6 +379,11 @@ typedef struct {
 } GaussianSplatTexParam;
 
 typedef struct {
+	unsigned int imageMapIndex;
+	unsigned int trianglesPerSplat;
+} GaussianSplatColorTexParam;
+
+typedef struct {
 	unsigned int texIndex;
 	float scale;
 } NormalMapTexParam;
@@ -541,6 +546,7 @@ typedef struct {
 		HitPointVertexAOVTexParam hitPointVertexAOV;
 		HitPointTriangleAOVTexParam hitPointTriangleAOV;
 		GaussianSplatTexParam gaussianSplat;
+		GaussianSplatColorTexParam gaussianSplatColor;
 		NormalMapTexParam normalMap;
 		BlackBodyParam blackBody;
 		IrregularDataParam irregularData;

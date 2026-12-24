@@ -72,7 +72,7 @@ typedef enum {
 	// Fresnel textures
 	FRESNELCOLOR_TEX, FRESNELCONST_TEX,
 	// 3D Gaussian splats
-	GAUSSIANSPLAT_TEX
+	GAUSSIANSPLAT_TEX, GAUSSIANSPLATCOLOR_TEX
 } TextureType;
 
 class Texture : public luxrays::NamedObject

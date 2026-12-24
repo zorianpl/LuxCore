@@ -56,6 +56,7 @@
 #include "slg/textures/fresnel/fresnelsopra.h"
 #include "slg/textures/fresnel/fresneltexture.h"
 #include "slg/textures/hitpoint/gaussiansplat.h"
+#include "slg/textures/hitpoint/gaussiansplatcolor.h"
 #include "slg/textures/hitpoint/hitpointaov.h"
 #include "slg/textures/hitpoint/hitpointcolor.h"
 #include "slg/textures/hitpoint/position.h"
@@ -172,7 +173,8 @@ void Scene::ParseTextures(const Properties &props) {
 
 		auto tex = CreateTexture(texName, props);
 		// Density grid data are stored with image maps
-		if ((tex->GetType() == IMAGEMAP) || (tex->GetType() == DENSITYGRID_TEX))
+		if ((tex->GetType() == IMAGEMAP) || (tex->GetType() == DENSITYGRID_TEX) ||
+				(tex->GetType() == GAUSSIANSPLATCOLOR_TEX))
 			editActions.AddAction(IMAGEMAPS_EDIT);
 
 		if (texDefs.IsTextureDefined(texName)) {
@@ -527,6 +529,15 @@ TextureUPtr Scene::CreateTexture(const string &texName, const Properties &props)
 					ToString(EXTMESH_MAX_DATA_COUNT - 6) + "): " + ToString(uvIndex));
 
 		tex = std::make_unique<GaussianSplatTexture>(uvIndex);
+	} else if (texType == "gaussiansplatcolor") {
+		// The coefficients image map is data: no resize policy
+		const string name = props.Get(Property(propName + ".file")("")).Get<string>();
+		auto& im = imgMapCache.GetImageMap(name, ImageMapConfig(props, propName), false);
+		const u_int trisPerSplat = props.Get(Property(propName + ".trianglespersplat")(20u)).Get<u_int>();
+		if (trisPerSplat == 0)
+			throw runtime_error("Gaussian splat color texture " + texName + " needs trianglespersplat > 0");
+
+		tex = std::make_unique<GaussianSplatColorTexture>(im, trisPerSplat);
 	} else if (texType == "cloud") {
 		const float radius = props.Get(Property(propName + ".radius")(.50)).Get<double>();
 		const float noisescale = props.Get(Property(propName + ".noisescale")(.50)).Get<double>();
