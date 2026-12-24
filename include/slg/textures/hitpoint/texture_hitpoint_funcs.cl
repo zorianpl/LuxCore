@@ -384,4 +384,105 @@ OPENCL_FORCE_NOT_INLINE void ShadingNormalTexture_EvalOp(
 			break;
 	}
 }
+//------------------------------------------------------------------------------
+// GaussianSplat texture
+//
+// See slg/textures/hitpoint/gaussiansplat.h for the data layout
+//------------------------------------------------------------------------------
+
+OPENCL_FORCE_INLINE float3 GaussianSplatTexture_RotateInverse(const float w, const float3 qv, const float3 v) {
+	const float3 u = -qv;
+	const float3 t = 2.f * cross(u, v);
+	return v + w * t + cross(u, t);
+}
+
+OPENCL_FORCE_INLINE float GaussianSplatTexture_ConstEvaluateFloat(__global const HitPoint *hitPoint,
+		const uint uvIndex
+		TEXTURES_PARAM_DECL) {
+	// Only the front face of the hull is tested: one test per splat and ray
+	if (!hitPoint->intoObject || (hitPoint->meshIndex == NULL_INDEX))
+		return 0.f;
+
+	const float2 d0 = HitPoint_GetUV(hitPoint, uvIndex EXTMESH_PARAM);
+	const float2 d1 = HitPoint_GetUV(hitPoint, uvIndex + 1 EXTMESH_PARAM);
+	const float2 d2 = HitPoint_GetUV(hitPoint, uvIndex + 2 EXTMESH_PARAM);
+	const float2 d3 = HitPoint_GetUV(hitPoint, uvIndex + 3 EXTMESH_PARAM);
+	const float2 d4 = HitPoint_GetUV(hitPoint, uvIndex + 4 EXTMESH_PARAM);
+	const float2 d5 = HitPoint_GetUV(hitPoint, uvIndex + 5 EXTMESH_PARAM);
+
+	const float3 mu = MAKE_FLOAT3(d0.x, d0.y, d1.x);
+	const float opacity = d1.y;
+	const float3 invScale = MAKE_FLOAT3(d2.x, d2.y, d3.x);
+	float qw = d3.y;
+	float3 qv = MAKE_FLOAT3(d4.x, d4.y, d5.x);
+	const float qLen2 = qw * qw + dot(qv, qv);
+	if (!(qLen2 > 0.f))
+		return 0.f;
+	const float qInvLen = 1.f / sqrt(qLen2);
+	qw *= qInvLen;
+	qv *= qInvLen;
+
+	// Ray in the object space
+	const float3 p = Transform_InvApplyPoint(&hitPoint->localToWorld, VLOAD3F(&hitPoint->p.x));
+	const float3 dir = Transform_InvApplyVector(&hitPoint->localToWorld, VLOAD3F(&hitPoint->fixedDir.x));
+
+	// Ray in the unit Gaussian space: S^-1 R^T (x - mu)
+	const float3 o = GaussianSplatTexture_RotateInverse(qw, qv, p - mu) * invScale;
+	const float3 d = GaussianSplatTexture_RotateInverse(qw, qv, dir) * invScale;
+
+	const float dd = dot(d, d);
+	if (!(dd > 0.f))
+		return 0.f;
+
+	// Point of maximum response along the ray
+	const float t = -dot(o, d) / dd;
+	const float3 x = o + t * d;
+	const float e = dot(x, x);
+
+	const float response = opacity * exp(-.5f * e);
+
+	return isfinite(response) ? clamp(response, 0.f, 1.f) : 0.f;
+}
+
+OPENCL_FORCE_NOT_INLINE void GaussianSplatTexture_EvalOp(
+		__global const Texture* restrict texture,
+		const TextureEvalOpType evalType,
+		__global float *evalStack,
+		uint *evalStackOffset,
+		__global const HitPoint *hitPoint,
+		const float sampleDistance
+		TEXTURES_PARAM_DECL) {
+	switch (evalType) {
+		case EVAL_FLOAT: {
+			const float eval = GaussianSplatTexture_ConstEvaluateFloat(hitPoint,
+					texture->gaussianSplat.uvIndex
+					TEXTURES_PARAM);
+			EvalStack_PushFloat(eval);
+			break;
+		}
+		case EVAL_SPECTRUM: {
+			const float eval = GaussianSplatTexture_ConstEvaluateFloat(hitPoint,
+					texture->gaussianSplat.uvIndex
+					TEXTURES_PARAM);
+			EvalStack_PushFloat3(MAKE_FLOAT3(eval, eval, eval));
+			break;
+		}
+		case EVAL_BUMP_GENERIC_OFFSET_U:
+			Texture_EvalOpGenericBumpOffsetU(evalStack, evalStackOffset,
+					hitPoint, sampleDistance);
+			break;
+		case EVAL_BUMP_GENERIC_OFFSET_V:
+			Texture_EvalOpGenericBumpOffsetV(evalStack, evalStackOffset,
+					hitPoint, sampleDistance);
+			break;
+		case EVAL_BUMP:
+			Texture_EvalOpGenericBump(evalStack, evalStackOffset,
+					hitPoint, sampleDistance);
+			break;
+		default:
+			// Something wrong here
+			break;
+	}
+}
+
 // vim: autoindent noexpandtab tabstop=4 shiftwidth=4

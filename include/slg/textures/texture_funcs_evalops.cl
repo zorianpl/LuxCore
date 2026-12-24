@@ -390,6 +390,13 @@ OPENCL_FORCE_NOT_INLINE void Texture_EvalOp(
 					hitPoint, sampleDistance TEXTURES_PARAM);
 			break;
 		//----------------------------------------------------------------------
+		// GAUSSIANSPLAT_TEX
+		//----------------------------------------------------------------------
+		case GAUSSIANSPLAT_TEX:
+			GaussianSplatTexture_EvalOp(texture, evalType, evalStack, evalStackOffset,
+					hitPoint, sampleDistance TEXTURES_PARAM);
+			break;
+		//----------------------------------------------------------------------
 		// NORMALMAP_TEX
 		//----------------------------------------------------------------------
 		case NORMALMAP_TEX: {

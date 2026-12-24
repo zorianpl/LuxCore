@@ -51,6 +51,7 @@
 #include "slg/textures/fresnel/fresnelpreset.h"
 #include "slg/textures/fresnel/fresnelsopra.h"
 #include "slg/textures/fresnel/fresneltexture.h"
+#include "slg/textures/hitpoint/gaussiansplat.h"
 #include "slg/textures/hitpoint/hitpointaov.h"
 #include "slg/textures/hitpoint/hitpointcolor.h"
 #include "slg/textures/hitpoint/position.h"
@@ -374,6 +375,7 @@ u_int CompiledScene::CompileTextureOps(const u_int texIndex,
 		case slg::ocl::HITPOINTGREY:
 		case slg::ocl::HITPOINTVERTEXAOV:
 		case slg::ocl::HITPOINTTRIANGLEAOV:
+		case slg::ocl::GAUSSIANSPLAT_TEX:
 		case slg::ocl::CLOUD_TEX:
 		case slg::ocl::FBM_TEX:
 		case slg::ocl::MARBLE:
@@ -2017,6 +2019,13 @@ void CompiledScene::CompileTextures() {
 
 				tex->type = slg::ocl::HITPOINTTRIANGLEAOV;
 				tex->hitPointTriangleAOV.dataIndex = hpt.GetDataIndex();
+				break;
+			}
+			case GAUSSIANSPLAT_TEX: {
+				auto& gst = dynamic_cast<const GaussianSplatTexture &>(t);
+
+				tex->type = slg::ocl::GAUSSIANSPLAT_TEX;
+				tex->gaussianSplat.uvIndex = gst.GetUVIndex();
 				break;
 			}
             case NORMALMAP_TEX: {

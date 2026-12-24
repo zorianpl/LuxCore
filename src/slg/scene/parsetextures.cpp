@@ -55,6 +55,7 @@
 #include "slg/textures/fresnel/fresnelpreset.h"
 #include "slg/textures/fresnel/fresnelsopra.h"
 #include "slg/textures/fresnel/fresneltexture.h"
+#include "slg/textures/hitpoint/gaussiansplat.h"
 #include "slg/textures/hitpoint/hitpointaov.h"
 #include "slg/textures/hitpoint/hitpointcolor.h"
 #include "slg/textures/hitpoint/position.h"
@@ -518,6 +519,14 @@ TextureUPtr Scene::CreateTexture(const string &texName, const Properties &props)
 		const u_int dataIndex = Clamp(props.Get(Property(propName + ".dataindex")(0u)).Get<u_int>(), 0u, EXTMESH_MAX_DATA_COUNT);
 
 		tex = std::make_unique<HitPointTriangleAOVTexture>(dataIndex);
+	} else if (texType == "gaussiansplat") {
+		// Uses 6 consecutive UV sets starting at uvindex
+		const u_int uvIndex = props.Get(Property(propName + ".uvindex")(1u)).Get<u_int>();
+		if (uvIndex + 6 > EXTMESH_MAX_DATA_COUNT)
+			throw runtime_error("Gaussian splat texture " + texName + " needs 6 UV sets starting at uvindex (max. " +
+					ToString(EXTMESH_MAX_DATA_COUNT - 6) + "): " + ToString(uvIndex));
+
+		tex = std::make_unique<GaussianSplatTexture>(uvIndex);
 	} else if (texType == "cloud") {
 		const float radius = props.Get(Property(propName + ".radius")(.50)).Get<double>();
 		const float noisescale = props.Get(Property(propName + ".noisescale")(.50)).Get<double>();
