@@ -95,7 +95,17 @@ public:
 	virtual BSDFEvent GetEventTypes() const = 0;
 
 	virtual bool IsLightSource() const {
-		return static_cast<bool>(emittedTex);
+		return static_cast<bool>(emittedTex) && isEmissionLightSource;
+	}
+
+	// Emission without light sources: no TriangleLight is created for the
+	// mesh triangles. The emission is only added when a path hits the
+	// surface (weight 1, no direct light sampling). Useful for meshes with
+	// millions of small emitting triangles (i.e. Gaussian splats).
+	void SetEmissionLightSource(const bool v) { isEmissionLightSource = v; }
+	bool IsEmissionLightSource() const { return isEmissionLightSource; }
+	bool IsEmissionWithoutLight() const {
+		return static_cast<bool>(emittedTex) && !isEmissionLightSource;
 	}
 
 	void SetPhotonGIEnabled(const bool v) { isPhotonGIEnabled = v; }
@@ -285,7 +295,7 @@ protected:
 
 	bool isVisibleIndirectDiffuse, isVisibleIndirectGlossy, isVisibleIndirectSpecular,
 		usePrimitiveArea, isShadowCatcher, isShadowCatcherOnlyInfiniteLights, isPhotonGIEnabled,
-		isHoldout;
+		isHoldout, isEmissionLightSource;
 };
 
 //------------------------------------------------------------------------------

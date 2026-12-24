@@ -321,6 +321,14 @@ __kernel void AdvancePaths_MK_HIT_OBJECT(
 				bsdf,
 				sampleResult
 				LIGHTS_PARAM);
+	} else if (checkDirectLightHit && mats[bsdf->materialIndex].isEmissionWithoutLight) {
+		DirectHitMaterialEmission(
+				&taskConfig->film,
+				pathInfo,
+				&taskState->throughput,
+				bsdf,
+				sampleResult
+				MATERIALS_PARAM);
 	}
 
 	//----------------------------------------------------------------------

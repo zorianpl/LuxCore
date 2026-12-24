@@ -808,6 +808,7 @@ MaterialUPtr Scene::CreateMaterial(
 
 	mat->SetPhotonGIEnabled(parseBool("photongi.enable", true));
 	mat->SetHoldout(parseBool("holdout.enable", false));
+	mat->SetEmissionLightSource(parseBool("emission.lightsource", true));
 
 	// Check if there is a image or IES map
 	auto emissionMap = CreateEmissionMap(propName + ".emission", props);
