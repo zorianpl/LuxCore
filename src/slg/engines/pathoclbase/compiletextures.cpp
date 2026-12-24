@@ -2026,6 +2026,7 @@ void CompiledScene::CompileTextures() {
 
 				tex->type = slg::ocl::GAUSSIANSPLAT_TEX;
 				tex->gaussianSplat.uvIndex = gst.GetUVIndex();
+				tex->gaussianSplat.optixAnyHit = gst.IsOptixAnyHit() ? 1 : 0;
 				break;
 			}
             case NORMALMAP_TEX: {

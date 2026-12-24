@@ -36,6 +36,14 @@ struct OptixOpacityData {
 		unsigned int width, height, channels, uvIndex;
 		float uScale, vScale, uDelta, vDelta, gain;
 		bool nearest;
+
+		// 3D Gaussian splats (kind = 1): one hull of vertsPerSplat vertices per
+		// splat, 12 floats per splat (center, 1 / scale, rotation w x y z, opacity,
+		// unused), worldToObject as the first 3 rows of the matrix
+		unsigned int kind = 0;
+		unsigned int vertsPerSplat = 0;
+		std::vector<float> splats;
+		float worldToObject[12] = {};
 	};
 	std::vector<Map> maps;
 };

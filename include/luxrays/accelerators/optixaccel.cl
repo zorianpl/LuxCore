@@ -145,6 +145,7 @@ struct OptixOpacityRecord {
 	CUdeviceptr triangles, uvs, pixels;
 	unsigned int width, height, channels, nearest;
 	float uScale, vScale, uDelta, vDelta, gain;
+	unsigned int kind;
 };
 static_assert(sizeof(OptixOpacityRecord) == 64, "Invalid opacity record layout");
 
@@ -195,11 +196,97 @@ static __forceinline__ __device__ float OpacityLookup(const OptixOpacityRecord &
 	return map.gain * (ids * idt * c0 + ids * dt * c1 + ds * idt * c2 + ds * dt * c3);
 }
 
+static __forceinline__ __device__ unsigned int optixGetHitKind() {
+	unsigned int u0;
+	asm("call (%0), _optix_get_hit_kind, ();" : "=r"(u0) :);
+	return u0;
+}
+
+// Bob Jenkins lookup3 final mix, as hash_float3_to_float() in Cycles
+static __forceinline__ __device__ unsigned int GSplatRot(const unsigned int x, const unsigned int k) {
+	return (x << k) | (x >> (32 - k));
+}
+
+static __forceinline__ __device__ float GSplatHash(const float x, const float y, const float z) {
+	unsigned int a, b, c;
+	a = b = c = 0xdeadbeefu + (3u << 2) + 13u;
+	c += __float_as_uint(z);
+	b += __float_as_uint(y);
+	a += __float_as_uint(x);
+	c ^= b; c -= GSplatRot(b, 14);
+	a ^= c; a -= GSplatRot(c, 11);
+	b ^= a; b -= GSplatRot(a, 25);
+	c ^= b; c -= GSplatRot(b, 16);
+	a ^= c; a -= GSplatRot(c, 4);
+	b ^= a; b -= GSplatRot(a, 14);
+	c ^= b; c -= GSplatRot(b, 24);
+	return c * (1.f / 4294967296.f);
+}
+
+static __forceinline__ __device__ float3 GSplatRotateInverse(const float w, const float3 qv, const float3 v) {
+	const float3 u = -qv;
+	const float3 t = 2.f * cross(u, v);
+	return v + w * t + cross(u, t);
+}
+
+// Stochastic 3D Gaussian splat test (Sun et al. 2025), response at the
+// maximum density point along the ray (3DGRT). Same math as the
+// gaussiansplat texture. Back faces of the hull are always skipped, so each
+// splat is tested once per ray.
+static __forceinline__ __device__ void GSplatAnyHit(const OptixOpacityRecord &map) {
+	if (optixGetHitKind() != 0xFEu) {
+		optixIgnoreIntersection();
+		return;
+	}
+
+	const uint3 tri = ((const uint3 *)map.triangles)[optixGetPrimitiveIndex()];
+	const float *s = (const float *)map.pixels + (tri.x / map.width) * 12;
+	const float *m = (const float *)map.uvs;
+
+	const Ray *ray = &((const Ray *)optixAccelParams.rayBuff)[optixGetLaunchIndex().x];
+	const float3 wo = make_float3(ray->o.x, ray->o.y, ray->o.z);
+	const float3 wd = make_float3(ray->d.x, ray->d.y, ray->d.z);
+	const float3 p = make_float3(
+			m[0] * wo.x + m[1] * wo.y + m[2] * wo.z + m[3],
+			m[4] * wo.x + m[5] * wo.y + m[6] * wo.z + m[7],
+			m[8] * wo.x + m[9] * wo.y + m[10] * wo.z + m[11]);
+	const float3 dir = make_float3(
+			m[0] * wd.x + m[1] * wd.y + m[2] * wd.z,
+			m[4] * wd.x + m[5] * wd.y + m[6] * wd.z,
+			m[8] * wd.x + m[9] * wd.y + m[10] * wd.z);
+
+	const float3 mu = make_float3(s[0], s[1], s[2]);
+	const float3 invScale = make_float3(s[3], s[4], s[5]);
+	const float qw = s[6];
+	const float3 qv = make_float3(s[7], s[8], s[9]);
+	const float opacity = s[10];
+
+	const float3 o = GSplatRotateInverse(qw, qv, p - mu) * invScale;
+	const float3 d = GSplatRotateInverse(qw, qv, dir) * invScale;
+	const float dd = dot(d, d);
+	if (!(dd > 0.f)) {
+		optixIgnoreIntersection();
+		return;
+	}
+	const float t = -dot(o, d) / dd;
+	const float3 x = o + t * d;
+	const float response = opacity * __expf(-.5f * dot(x, x));
+
+	// Hash of the maximum density point along the ray in the object space
+	const float3 h = p + t * dir;
+	if (!(GSplatHash(h.x, h.y, h.z) < response))
+		optixIgnoreIntersection();
+}
+
 // Both eye and shadow rays use this hit group. Partial coverage must still
 // consume the path's pass-through event in LuxCore, in closest-hit order.
 extern "C" __global__ void __anyhit__OptixOpacity() {
 	const OptixOpacityRecord &map =
 			((const OptixOpacityRecord *)optixAccelParams.opacityMaps)[optixGetInstanceId()];
+	if (map.kind == 1u) {
+		GSplatAnyHit(map);
+		return;
+	}
 	const uint3 tri = ((const uint3 *)map.triangles)[optixGetPrimitiveIndex()];
 	const float2 *uv = (const float2 *)map.uvs;
 	const float2 a = uv[tri.x], b = uv[tri.y], c = uv[tri.z];

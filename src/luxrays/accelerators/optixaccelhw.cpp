@@ -42,10 +42,14 @@ typedef struct Params {
 	CUdeviceptr opacityMaps;
 } OptixAccelParams;
 
+// kind 0: byte opacity map (triangles, uvs, pixels)
+// kind 1: Gaussian splats (triangles, uvs = worldToObject 3x4, pixels = splats,
+//         width = vertices per splat)
 struct OptixOpacityRecord {
 	CUdeviceptr triangles, uvs, pixels;
 	unsigned int width, height, channels, nearest;
 	float uScale, vScale, uDelta, vDelta, gain;
+	unsigned int kind;
 };
 static_assert(sizeof(OptixOpacityRecord) == 64);
 
@@ -633,12 +637,24 @@ private:
 			const auto &base = (mesh->GetType() == TYPE_EXT_TRIANGLE_INSTANCE) ?
 					dynamic_cast<const ExtInstanceTriangleMesh &>(*mesh).GetExtTriangleMesh() :
 					dynamic_cast<const ExtTriangleMesh &>(*mesh);
+			if (map.kind == 1) {
+				records[id] = {
+					upload(base.GetTriangles().data(), base.GetTriangles().size_bytes()),
+					upload(map.worldToObject, sizeof(map.worldToObject)),
+					upload(map.splats.data(), map.splats.size() * sizeof(float)),
+					map.vertsPerSplat, 0u, 0u, 0u,
+					0.f, 0.f, 0.f, 0.f, 0.f,
+					1u
+				};
+				continue;
+			}
 			records[id] = {
 				upload(base.GetTriangles().data(), base.GetTriangles().size_bytes()),
 				upload(base.GetUVs(map.uvIndex).get(), base.GetTotalVertexCount() * sizeof(UV)),
 				upload(map.pixels, size_t(map.width) * map.height * map.channels),
 				map.width, map.height, map.channels, map.nearest ? 1u : 0u,
-				map.uScale, map.vScale, map.uDelta, map.vDelta, map.gain
+				map.uScale, map.vScale, map.uDelta, map.vDelta, map.gain,
+				0u
 			};
 		}
 		const auto table = upload(records.data(), records.size() * sizeof(OptixOpacityRecord));

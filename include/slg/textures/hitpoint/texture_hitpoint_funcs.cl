@@ -397,11 +397,14 @@ OPENCL_FORCE_INLINE float3 GaussianSplatTexture_RotateInverse(const float w, con
 }
 
 OPENCL_FORCE_INLINE float GaussianSplatTexture_ConstEvaluateFloat(__global const HitPoint *hitPoint,
-		const uint uvIndex
+		const uint uvIndex, const uint optixAnyHit
 		TEXTURES_PARAM_DECL) {
 	// Only the front face of the hull is tested: one test per splat and ray
 	if (!hitPoint->intoObject || (hitPoint->meshIndex == NULL_INDEX))
 		return 0.f;
+	// The OptiX any-hit program only reports accepted splats
+	if (optixAnyHit)
+		return 1.f;
 
 	const float2 d0 = HitPoint_GetUV(hitPoint, uvIndex EXTMESH_PARAM);
 	const float2 d1 = HitPoint_GetUV(hitPoint, uvIndex + 1 EXTMESH_PARAM);
@@ -455,14 +458,14 @@ OPENCL_FORCE_NOT_INLINE void GaussianSplatTexture_EvalOp(
 	switch (evalType) {
 		case EVAL_FLOAT: {
 			const float eval = GaussianSplatTexture_ConstEvaluateFloat(hitPoint,
-					texture->gaussianSplat.uvIndex
+					texture->gaussianSplat.uvIndex, texture->gaussianSplat.optixAnyHit
 					TEXTURES_PARAM);
 			EvalStack_PushFloat(eval);
 			break;
 		}
 		case EVAL_SPECTRUM: {
 			const float eval = GaussianSplatTexture_ConstEvaluateFloat(hitPoint,
-					texture->gaussianSplat.uvIndex
+					texture->gaussianSplat.uvIndex, texture->gaussianSplat.optixAnyHit
 					TEXTURES_PARAM);
 			EvalStack_PushFloat3(MAKE_FLOAT3(eval, eval, eval));
 			break;

@@ -374,6 +374,8 @@ typedef struct {
 
 typedef struct {
 	unsigned int uvIndex;
+	// 1 when the OptiX any-hit program already performed the test
+	unsigned int optixAnyHit;
 } GaussianSplatTexParam;
 
 typedef struct {

@@ -69,10 +69,16 @@ public:
 
 	u_int GetUVIndex() const { return uvIndex; }
 
+	// Set by the scene preprocessing when the OptiX any-hit program already
+	// performs the stochastic test on the GPU (the CPU code path ignores it)
+	void SetOptixAnyHit(const bool v) const { optixAnyHit = v; }
+	bool IsOptixAnyHit() const { return optixAnyHit; }
+
 	virtual luxrays::PropertiesUPtr ToProperties(const ImageMapCache &imgMapCache, const bool useRealFileName) const;
 
 private:
 	const u_int uvIndex;
+	mutable bool optixAnyHit = false;
 };
 
 }

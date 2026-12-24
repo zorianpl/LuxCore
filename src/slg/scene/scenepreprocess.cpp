@@ -28,6 +28,7 @@
 #include "slg/imagemap/resizepolicies/resizepolicies.h"
 #include "slg/materials/material.h"
 #include "slg/textures/imagemaptex.h"
+#include "slg/textures/hitpoint/gaussiansplat.h"
 #include "slg/textures/mapping/mapping.h"
 #endif
 
@@ -89,12 +90,21 @@ static bool GetOptixOpacityMap(const SceneObject &obj, OptixOpacityData::Map &ou
 	return true;
 }
 
+static bool GetOptixGSplatMap(const SceneObject &obj, OptixOpacityData::Map &out);
+
 static std::shared_ptr<const OptixOpacityData> BuildOptixOpacity(const SceneObjectDefinitions &objDefs) {
 	auto data = std::make_shared<OptixOpacityData>();
 	data->maps.resize(objDefs.GetSize());
 	std::unordered_map<const void *, bool> hasZero;
 	u_int count = 0;
+	u_int splatCount = 0;
 	for (u_int i = 0; i < objDefs.GetSize(); ++i) {
+		// Filled in place: the record points to its own splat array
+		if (GetOptixGSplatMap(objDefs.GetSceneObject(i), data->maps[i])) {
+			++splatCount;
+			++count;
+			continue;
+		}
 		OptixOpacityData::Map map;
 		if (!GetOptixOpacityMap(objDefs.GetSceneObject(i), map))
 			continue;
@@ -112,12 +122,83 @@ static std::shared_ptr<const OptixOpacityData> BuildOptixOpacity(const SceneObje
 		data->maps[i] = map;
 		++count;
 	}
-	SDL_LOG("OptiX opacity candidates: " << count << "/" << objDefs.GetSize());
+	SDL_LOG("OptiX opacity candidates: " << count << "/" << objDefs.GetSize() <<
+			" (Gaussian splat objects: " << splatCount << ")");
 	if (!count) {
 		SDL_LOG("OptiX opacity skipped because no instance has a supported mask with zero coverage.");
 		return {};
 	}
 	return data;
+}
+#endif
+
+#if !defined(LUXRAYS_DISABLE_CUDA)
+// 3D Gaussian splat hulls: the stochastic test runs in the OptiX any-hit
+// program, the gaussiansplat texture then only has to keep accepted hits.
+static bool GetOptixGSplatMap(const SceneObject &obj, OptixOpacityData::Map &out) {
+	const auto &mat = obj.GetMaterial();
+	if (obj.IsCameraInvisible() || mat.IsShadowCatcher() ||
+			mat.GetInteriorVolume() || mat.GetExteriorVolume() ||
+			mat.GetPassThroughShadowTransparencyOverride() ||
+			!mat.GetPassThroughShadowTransparency().Black())
+		return false;
+
+	const auto front = mat.GetFrontTransparencyTexture();
+	if (!front || front.get() != mat.GetBackTransparencyTexture().get() ||
+			front->GetType() != GAUSSIANSPLAT_TEX)
+		return false;
+	const auto &tex = static_cast<const GaussianSplatTexture &>(*front);
+
+	const auto &mesh = obj.GetExtMesh();
+	if (mesh.GetType() != TYPE_EXT_TRIANGLE && mesh.GetType() != TYPE_EXT_TRIANGLE_INSTANCE)
+		return false;
+	const auto &base = (mesh.GetType() == TYPE_EXT_TRIANGLE_INSTANCE) ?
+			dynamic_cast<const ExtInstanceTriangleMesh &>(mesh).GetExtTriangleMesh() :
+			dynamic_cast<const ExtTriangleMesh &>(mesh);
+
+	const u_int uvIndex = tex.GetUVIndex();
+	if (uvIndex + 6 > EXTMESH_MAX_DATA_COUNT)
+		return false;
+	for (u_int i = 0; i < 6; ++i)
+		if (!base.HasUVs(uvIndex + i))
+			return false;
+
+	// One closed hull per splat, the exporter writes 12 vertices per splat
+	constexpr u_int vertsPerSplat = 12;
+	const u_int vertCount = base.GetTotalVertexCount();
+	if (!vertCount || (vertCount % vertsPerSplat))
+		return false;
+	const u_int splatCount = vertCount / vertsPerSplat;
+
+	const UV *uv[6];
+	for (u_int i = 0; i < 6; ++i)
+		uv[i] = base.GetUVs(uvIndex + i).get();
+
+	out.kind = 1;
+	out.vertsPerSplat = vertsPerSplat;
+	out.splats.resize(size_t(splatCount) * 12);
+	for (u_int s = 0; s < splatCount; ++s) {
+		const u_int v = s * vertsPerSplat;
+		float *d = &out.splats[size_t(s) * 12];
+		float qw = uv[3][v].v, qx = uv[4][v].u, qy = uv[4][v].v, qz = uv[5][v].u;
+		const float qLen2 = qw * qw + qx * qx + qy * qy + qz * qz;
+		const float qInv = (qLen2 > 0.f) ? 1.f / sqrtf(qLen2) : 0.f;
+		d[0] = uv[0][v].u; d[1] = uv[0][v].v; d[2] = uv[1][v].u;
+		d[3] = uv[2][v].u; d[4] = uv[2][v].v; d[5] = uv[3][v].u;
+		d[6] = qw * qInv; d[7] = qx * qInv; d[8] = qy * qInv; d[9] = qz * qInv;
+		// A zero rotation is invalid: never accepted
+		d[10] = (qLen2 > 0.f) ? uv[1][v].v : 0.f;
+		d[11] = 0.f;
+	}
+	out.pixels = out.splats.data();
+
+	const Matrix4x4 &w2o = mesh.GetLocal2World(0.f).mInv;
+	for (u_int r = 0; r < 3; ++r)
+		for (u_int c = 0; c < 4; ++c)
+			out.worldToObject[r * 4 + c] = w2o.m[r][c];
+
+	tex.SetOptixAnyHit(true);
+	return true;
 }
 #endif
 
