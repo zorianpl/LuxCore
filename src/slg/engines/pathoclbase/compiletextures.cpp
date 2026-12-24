@@ -2035,7 +2035,9 @@ void CompiledScene::CompileTextures() {
 				auto& gsc = dynamic_cast<const GaussianSplatColorTexture &>(t);
 
 				tex->type = slg::ocl::GAUSSIANSPLATCOLOR_TEX;
-				tex->gaussianSplatColor.imageMapIndex = scene.GetImageMaps().GetImageMapIndex(gsc.GetImageMap());
+				tex->gaussianSplatColor.dcImageMapIndex = scene.GetImageMaps().GetImageMapIndex(gsc.GetDCImageMap());
+				tex->gaussianSplatColor.shImageMapIndex = gsc.GetSHImageMap() ?
+					scene.GetImageMaps().GetImageMapIndex(*gsc.GetSHImageMap()) : NULL_INDEX;
 				tex->gaussianSplatColor.trianglesPerSplat = gsc.GetTrianglesPerSplat();
 				break;
 			}

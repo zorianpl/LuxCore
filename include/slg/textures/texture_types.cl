@@ -379,7 +379,7 @@ typedef struct {
 } GaussianSplatTexParam;
 
 typedef struct {
-	unsigned int imageMapIndex;
+	unsigned int dcImageMapIndex, shImageMapIndex;
 	unsigned int trianglesPerSplat;
 } GaussianSplatColorTexParam;
 

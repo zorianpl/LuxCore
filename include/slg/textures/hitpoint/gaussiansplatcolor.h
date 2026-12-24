@@ -35,16 +35,18 @@ namespace slg {
 // where dir is the ray direction in the object space. To be used together
 // with the gaussiansplat (transparency) texture on the same splat hulls.
 //
-// The coefficients are stored in an RGB float image map, one row per splat
-// and 16 pixels per row: the DC term followed by the 15 coefficients of the
-// bands 1..3 (Blender attribute order radiance:sh_0..14). The splat index is
-// the triangle index divided by the number of hull triangles of a splat.
+// The DC term is stored in an RGB float image map (one pixel per splat, width
+// 1), the 15 coefficients of the bands 1..3 (Blender attribute order
+// radiance:sh_0..14) in an optional second RGB image map, one row per splat,
+// usually with byte storage: value = 2 * texel - 1, the same 8 bit
+// quantization of Cycles. The splat index is the triangle index divided by
+// the number of hull triangles of a splat.
 //------------------------------------------------------------------------------
 
 class GaussianSplatColorTexture : public Texture {
 public:
-	GaussianSplatColorTexture(ImageMapConstRef im, const u_int trisPerSplat) :
-		imageMap(im), trianglesPerSplat(trisPerSplat) { }
+	GaussianSplatColorTexture(ImageMapConstRef dc, const ImageMap *sh, const u_int trisPerSplat) :
+		dcMap(dc), shMap(sh), trianglesPerSplat(trisPerSplat) { }
 	virtual ~GaussianSplatColorTexture() { }
 
 	virtual TextureType GetType() const { return GAUSSIANSPLATCOLOR_TEX; }
@@ -53,17 +55,21 @@ public:
 	virtual float Y() const { return .5f; }
 	virtual float Filter() const { return .5f; }
 
-	ImageMapConstRef GetImageMap() const { return imageMap; }
+	ImageMapConstRef GetDCImageMap() const { return dcMap; }
+	const ImageMap *GetSHImageMap() const { return shMap; }
 	u_int GetTrianglesPerSplat() const { return trianglesPerSplat; }
 
 	virtual void AddReferencedImageMaps(std::unordered_set<const ImageMap *> &referencedImgMaps) const {
-		referencedImgMaps.insert(&imageMap);
+		referencedImgMaps.insert(&dcMap);
+		if (shMap)
+			referencedImgMaps.insert(shMap);
 	}
 
 	virtual luxrays::PropertiesUPtr ToProperties(const ImageMapCache &imgMapCache, const bool useRealFileName) const;
 
 private:
-	ImageMapConstRef imageMap;
+	ImageMapConstRef dcMap;
+	const ImageMap *shMap;
 	const u_int trianglesPerSplat;
 };
 

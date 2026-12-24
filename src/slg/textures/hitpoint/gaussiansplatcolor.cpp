@@ -38,11 +38,10 @@ Spectrum GaussianSplatColorTexture::GetSpectrumValue(const HitPoint &hitPoint) c
 	if (!hitPoint.mesh || (trianglesPerSplat == 0))
 		return Spectrum();
 
-	const ImageMapStorage &storage = imageMap.GetStorage();
+	const ImageMapStorage &dcStorage = dcMap.GetStorage();
 	const u_int splat = hitPoint.triangleIndex / trianglesPerSplat;
-	if (splat >= storage.GetHeight())
+	if (splat >= dcStorage.GetHeight())
 		return Spectrum();
-	const u_int base = splat * storage.GetWidth();
 
 	// Ray direction in the object space
 	Vector v = Inverse(hitPoint.localToWorld) * (-hitPoint.fixedDir);
@@ -73,10 +72,16 @@ Spectrum GaussianSplatColorTexture::GetSpectrumValue(const HitPoint &hitPoint) c
 	sh[14] = 1.445305721f * z * (x * x - y * y);
 	sh[15] = -.5900435899f * x * (x * x - 3.f * y * y);
 
-	const u_int count = Min<u_int>(storage.GetWidth(), 16);
-	Spectrum c;
-	for (u_int i = 0; i < count; ++i)
-		c += sh[i] * storage.GetSpectrum(base + i);
+	Spectrum c = sh[0] * dcStorage.GetSpectrum(splat * dcStorage.GetWidth());
+	if (shMap) {
+		const ImageMapStorage &shStorage = shMap->GetStorage();
+		if (splat < shStorage.GetHeight()) {
+			const u_int count = Min<u_int>(shStorage.GetWidth(), 15);
+			const u_int base = splat * shStorage.GetWidth();
+			for (u_int i = 0; i < count; ++i)
+				c += sh[i + 1] * (2.f * shStorage.GetSpectrum(base + i) - Spectrum(1.f));
+		}
+	}
 
 	// Add the 1/2 offset of [3dgs2023] and convert to linear
 	const Spectrum result(SRGBToLinear(c.c[0] + .5f), SRGBToLinear(c.c[1] + .5f), SRGBToLinear(c.c[2] + .5f));
@@ -93,9 +98,11 @@ PropertiesUPtr GaussianSplatColorTexture::ToProperties(const ImageMapCache &imgM
 
 	const string name = GetName();
 	props->Set(Property("scene.textures." + name + ".type")("gaussiansplatcolor"));
-	const string fileName = useRealFileName ?
-		imageMap.GetName() : imgMapCache.GetSequenceFileName(imageMap);
-	props->Set(Property("scene.textures." + name + ".file")(fileName));
+	props->Set(Property("scene.textures." + name + ".file")(useRealFileName ?
+		dcMap.GetName() : imgMapCache.GetSequenceFileName(dcMap)));
+	if (shMap)
+		props->Set(Property("scene.textures." + name + ".shfile")(useRealFileName ?
+			shMap->GetName() : imgMapCache.GetSequenceFileName(*shMap)));
 	props->Set(Property("scene.textures." + name + ".trianglespersplat")(trianglesPerSplat));
 
 	return props;

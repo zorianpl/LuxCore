@@ -1163,6 +1163,25 @@ static void Scene_DefineImageMap(
 ) {
   if (PyObject_CheckBuffer(obj.ptr())) {
     Py_buffer view;
+    // 8 bit buffers (numpy uint8, bytes): byte storage
+    if (!PyObject_GetBuffer(obj.ptr(), &view, PyBUF_C_CONTIGUOUS | PyBUF_FORMAT)) {
+      const bool isByte = (view.itemsize == 1) && view.format &&
+          ((std::string(view.format) == "B") || (std::string(view.format) == "c"));
+      PyBuffer_Release(&view);
+      if (isByte && !PyObject_GetBuffer(obj.ptr(), &view, PyBUF_SIMPLE)) {
+        if ((size_t)view.len >= width * height * channels) {
+          scene->DefineImageMap(imgMapName, (unsigned char *)view.buf, gamma, channels,
+              width, height, Scene::DEFAULT, Scene::REPEAT);
+          PyBuffer_Release(&view);
+          return;
+        }
+        const std::string errorMsg = "Not enough space in the buffer of Scene.DefineImageMap() method: " +
+            luxrays::ToString(view.len) + " instead of " + luxrays::ToString(width * height * channels);
+        PyBuffer_Release(&view);
+        throw std::runtime_error(errorMsg);
+      }
+    } else
+      PyErr_Clear();
     if (!PyObject_GetBuffer(obj.ptr(), &view, PyBUF_SIMPLE)) {
       if ((size_t)view.len >= width * height * channels * sizeof(float)) {
         float *buffer = (float *)view.buf;

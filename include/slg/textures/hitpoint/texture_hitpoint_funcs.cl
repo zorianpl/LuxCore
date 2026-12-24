@@ -501,15 +501,14 @@ OPENCL_FORCE_INLINE float GaussianSplatColorTexture_SRGBToLinear(const float c) 
 }
 
 OPENCL_FORCE_INLINE float3 GaussianSplatColorTexture_ConstEvaluateSpectrum(__global const HitPoint *hitPoint,
-		const uint imageMapIndex, const uint trianglesPerSplat
+		const uint dcImageMapIndex, const uint shImageMapIndex, const uint trianglesPerSplat
 		TEXTURES_PARAM_DECL) {
 	if ((hitPoint->meshIndex == NULL_INDEX) || (trianglesPerSplat == 0))
 		return BLACK;
 
-	__global const ImageMap *imageMap = &imageMapDescs[imageMapIndex];
-	const uint width = imageMap->width;
+	__global const ImageMap *dcMap = &imageMapDescs[dcImageMapIndex];
 	const uint splat = hitPoint->triangleIndex / trianglesPerSplat;
-	if (splat >= imageMap->height)
+	if (splat >= dcMap->height)
 		return BLACK;
 
 	// Ray direction in the object space
@@ -538,10 +537,15 @@ OPENCL_FORCE_INLINE float3 GaussianSplatColorTexture_ConstEvaluateSpectrum(__glo
 	sh[14] = 1.445305721f * z * (x * x - y * y);
 	sh[15] = -.5900435899f * x * (x * x - 3.f * y * y);
 
-	const uint count = min(width, 16u);
-	float3 c = BLACK;
-	for (uint i = 0; i < count; ++i)
-		c += sh[i] * ImageMapStorage_GetSpectrum(imageMap, i, splat IMAGEMAPS_PARAM);
+	float3 c = sh[0] * ImageMapStorage_GetSpectrum(dcMap, 0, splat IMAGEMAPS_PARAM);
+	if (shImageMapIndex != NULL_INDEX) {
+		__global const ImageMap *shMap = &imageMapDescs[shImageMapIndex];
+		if (splat < shMap->height) {
+			const uint count = min(shMap->width, 15u);
+			for (uint i = 0; i < count; ++i)
+				c += sh[i + 1] * (2.f * ImageMapStorage_GetSpectrum(shMap, i, splat IMAGEMAPS_PARAM) - 1.f);
+		}
+	}
 
 	// Add the 1/2 offset of [3dgs2023] and convert to linear
 	const float3 result = MAKE_FLOAT3(
@@ -563,14 +567,16 @@ OPENCL_FORCE_NOT_INLINE void GaussianSplatColorTexture_EvalOp(
 	switch (evalType) {
 		case EVAL_FLOAT: {
 			const float3 eval = GaussianSplatColorTexture_ConstEvaluateSpectrum(hitPoint,
-					texture->gaussianSplatColor.imageMapIndex, texture->gaussianSplatColor.trianglesPerSplat
+					texture->gaussianSplatColor.dcImageMapIndex, texture->gaussianSplatColor.shImageMapIndex,
+					texture->gaussianSplatColor.trianglesPerSplat
 					TEXTURES_PARAM);
 			EvalStack_PushFloat(Spectrum_Y(eval));
 			break;
 		}
 		case EVAL_SPECTRUM: {
 			const float3 eval = GaussianSplatColorTexture_ConstEvaluateSpectrum(hitPoint,
-					texture->gaussianSplatColor.imageMapIndex, texture->gaussianSplatColor.trianglesPerSplat
+					texture->gaussianSplatColor.dcImageMapIndex, texture->gaussianSplatColor.shImageMapIndex,
+					texture->gaussianSplatColor.trianglesPerSplat
 					TEXTURES_PARAM);
 			EvalStack_PushFloat3(eval);
 			break;
