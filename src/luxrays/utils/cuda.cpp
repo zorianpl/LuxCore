@@ -108,8 +108,12 @@ static bool ForcedCompileImage(
 	cudaOpts.push_back("--diag_suppress=68");
 
 	// Use full optimization for reusable native kernels.
-	if (!cubin) {
-		cudaOpts.push_back("--Ofast-compile=min"); // Requires nvrtc 12.9+
+	// --Ofast-compile requires nvrtc 12.9+: with an older nvrtc every runtime
+	// PTX compilation (for instance a changed OptiX module) would fail
+	int nvrtcMajor = 0, nvrtcMinor = 0;
+	nvrtcVersion(&nvrtcMajor, &nvrtcMinor);
+	if (!cubin && ((nvrtcMajor > 12) || ((nvrtcMajor == 12) && (nvrtcMinor >= 9)))) {
+		cudaOpts.push_back("--Ofast-compile=min");
 		cudaOpts.push_back("--split-compile=0");
 	}
 
