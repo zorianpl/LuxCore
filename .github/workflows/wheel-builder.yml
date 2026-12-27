@@ -549,7 +549,7 @@ jobs:
   # can download it without logging in to GitHub
   release-azr:
     needs: [build-wheels]
-    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/heads/azr-linux-') }}
+    if: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/heads/azr-linux-') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
