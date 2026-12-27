@@ -408,6 +408,13 @@ void MBVHKernel::UpdateBVHNodes() {
 						// Encode the page in the last 3 bits of the vertex index
 						node->triangleLeaf.v[j] = (vertexPage << 29) | vertexIndex;
 					}
+
+					// A mesh with only one triangle has a tree with only this leaf.
+					// The traversal reads the end of the tree from the first node
+					const u_int nextNodeIndex = BVHNodeData_GetSkipIndex(node->nodeData) + leafNodeOffset[leafIndex];
+					const u_int nodePage = nextNodeIndex / maxNodeCount;
+					const u_int nodeIndex = nextNodeIndex % maxNodeCount;
+					node->nodeData = 0x80000000u | (nodePage << 28) | nodeIndex;
 				} else {
 					const u_int nextNodeIndex = BVHNodeData_GetSkipIndex(node->nodeData) + leafNodeOffset[leafIndex];
 					const u_int nodePage = nextNodeIndex / maxNodeCount;
