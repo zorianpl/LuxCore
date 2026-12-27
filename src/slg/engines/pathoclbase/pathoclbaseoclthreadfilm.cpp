@@ -1216,6 +1216,10 @@ void PathOCLBaseOCLRenderThread::ThreadFilm::ClearFilm(
 
 	SetFilmKernelArgs(intersectionDevice, filmClearKernel, 1);
 
+	// Clear also the copy of the film in RAM. Otherwise, after a scene edit, it has
+	// the samples and the sample count of the old scene until the next transfer
+	film->Reset();
+
 	// Clear the film
 	const u_int filmPixelCount = film->GetWidth() * film->GetHeight();
 	intersectionDevice.EnqueueKernel(filmClearKernel,
